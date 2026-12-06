@@ -1,0 +1,755 @@
+<!doctype html>
+<!-- The paste, add, trips flow on the real page (public/index.html and its scripts)
+     against a fake API and a fake clipboard. No Node.
+     python3 -m http.server 8790 from the repo root, then open
+     http://127.0.0.1:8790/test/add-flow.html · the last line says PASS or FAIL.
+     ?shot=empty|readout|form|walk|cover|added|check|trip stops at that screen, for a screenshot.
+     Every PNR here is made up. -->
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="../public/style.css">
+<style>
+@font-face { font-family: "Archivo"; font-weight: 100 900; src: url("../public/fonts/archivo-latin.woff2") format("woff2"); }
+html.phone body { width: 390px; margin: 0 55px; overflow-x: hidden; }
+#out { font: 12px monospace; white-space: pre-wrap; padding: 16px; }
+</style>
+<body>
+<pre id="out">running</pre>
+<script>
+'use strict';
+// One block, so these names never clash with the page's own globals ($, show, check).
+{
+const SHOT = new URLSearchParams(location.search).get('shot');
+// Headless Chrome lays out at 500px at the least: a shot pins the page to a 390px phone.
+if (SHOT) document.documentElement.classList.add('phone');
+const SMS = 'PNR:1000000030,TRN:12560,DOJ:08-06-38,2A,LKO-BSB,DP:06:45,Boarding at LKO only,\nMAY PARKER,CNF,\nFare:1234,C Fee:35.4+PG.This rail travel is insured.\n-IRCTC';
+const TODAY = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+
+// ---------- fake API ----------
+let store = [];
+let posts = [];
+let lives = [];
+let postAnswer = null; // (body) -> [status, json] to override
+let postGate = null; // a promise the POST waits on: a slow network
+let quotaNow = null; // the quota /api/trips carries
+let offline = false; // one trip's GET fails as a network fault
+let listGate = null; // a promise GET /api/trips waits on
+const realFetch = window.fetch.bind(window);
+const reply = (status, json) => new Response(JSON.stringify(json), { status, headers: { 'Content-Type': 'application/json' } });
+window.fetch = async (input, init = {}) => {
+  const url = new URL(typeof input === 'string' ? input : input.url, location.origin);
+  const method = init.method || 'GET';
+  if (url.pathname === '/api/session') return reply(200, { ok: true });
+  if (url.pathname === '/stations.json') return reply(200, {});
+  if (url.pathname === '/api/live') {
+    lives.push(url.searchParams.get('date'));
+    // The ticket day is not a run day; the start day (D-11, D-12) is.
+    if (url.searchParams.get('date') === '2038-06-08') return reply(409, { error: { code: 'TRAIN_NOT_RUNNING', runDays: ['Mon'] } });
+    return reply(200, { cached: false, fetchedAt: new Date().toISOString(), freeForSeconds: 180, quota: { monthRemaining: 97, monthLimit: 100 }, data: {
+      trainNumber: '12560', startDate: '2038-06-07', status: 'not-started', delayMinutes: 0, exceptions: [], route: [
+        { stationCode: 'LKO', stationName: 'Lucknow', status: 'upcoming', scheduledDeparture: '2038-06-08T01:15:00Z' },
+        { stationCode: 'BSB', stationName: 'Varanasi', status: 'upcoming', scheduledArrival: '2038-06-08T13:20:00Z' },
+      ] } });
+  }
+  if (url.pathname === '/api/trips' && method === 'GET' && listGate) await listGate;
+  if (url.pathname === '/api/trips' && method === 'GET') return reply(200, { trips: store.map((t) => ({ ...t })), quota: quotaNow });
+  const one = /^\/api\/trips\/([a-f0-9]{12})$/.exec(url.pathname);
+  if (one && method === 'GET') {
+    if (offline) throw new TypeError('Failed to fetch');
+    const t = store.find((x) => x.id === one[1]);
+    return t ? reply(200, { trip: { halts: null, plan: null, ...t } }) : reply(404, { error: { code: 'NOT_FOUND' } });
+  }
+  if (url.pathname === '/api/trips' && method === 'POST') {
+    const body = JSON.parse(init.body);
+    posts.push(body);
+    if (postGate) await postGate;
+    if (postAnswer) return reply(...postAnswer(body));
+    // The Worker's rule: the pnr decides when both have one, else train, to and date.
+    const same = (body.pnr && store.find((t) => t.pnr === body.pnr))
+      || store.find((t) => (t.pnr && body.pnr ? t.pnr === body.pnr : t.train === body.train && t.to === body.to && (t.date === body.date || t.moved === body.date)));
+    if (same) {
+      let changed = false;
+      for (const key of ['pnr', 'cls', 'coach', 'berth', 'status', 'from']) {
+        if (body[key] && body[key] !== same[key]) {
+          same[key] = body[key];
+          changed = true;
+        }
+      }
+      return reply(200, { trip: same, existed: true, changed });
+    }
+    const trip = { id: 'aaaaaaaaaaaa', train: body.train, date: body.date, boardDate: null, from: body.from, to: body.to, pnr: body.pnr || null, cls: body.cls || null, coach: body.coach || null, berth: body.berth || null, status: body.status || null, past: body.date < TODAY, watch: null, fill: null };
+    store.push(trip);
+    return reply(200, { trip });
+  }
+  return reply(404, { error: { code: 'NOT_FOUND' } });
+};
+
+// ---------- helpers ----------
+const out = [];
+// Every line shows as it lands, so a run that hangs still shows its FAIL lines
+// and the last case it reached; the verdict replaces 'running' at the end.
+const live = () => { const o = document.getElementById('out'); if (o) o.textContent = `${out.join('\n')}\nrunning`; };
+const ok = (cond, name) => { out.push(cond ? `ok ${name}` : `FAIL ${name}`); live(); };
+const $ = (id) => document.getElementById(id);
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+async function until(cond, name, ms = 3000) {
+  for (let t = 0; t < ms; t += 20) {
+    try { if (cond()) return true; } catch { /* not yet */ }
+    await wait(20);
+  }
+  out.push(`FAIL timeout ${name}`);
+  live();
+  return false;
+}
+const shown = (id) => { const n = $(id); return n && !n.hidden && n.offsetParent !== null; };
+// a fixed element has no offsetParent: the cover is shown when it lays out.
+const coverShown = () => !$('cover').hidden && getComputedStyle($('cover')).display !== 'none';
+const text = (id) => $(id).textContent.trim();
+function load(src) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = src;
+    s.onload = resolve;
+    s.onerror = reject;
+    document.body.append(s);
+  });
+}
+const rows = () => Object.fromEntries([...$('ticket-facts').children].map((d) => [d.querySelector('dt').textContent, d.querySelector('dd')]));
+
+// The laws that hold on every screen: no textarea, 16px fields, no sentence.
+function laws(where) {
+  ok(!document.querySelector('textarea'), `${where} · no textarea`);
+  const small = [...document.querySelectorAll('main input:not([type="hidden"])')]
+    .filter((i) => parseFloat(getComputedStyle(i).fontSize) < 16).map((i) => i.id);
+  ok(!small.length, `${where} · inputs 16px${small.length ? ` (${small.join(' ')})` : ''}`);
+  const walker = document.createTreeWalker(document.querySelector('main'), NodeFilter.SHOW_TEXT);
+  const bad = [];
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    const t = n.textContent.trim();
+    // the quota line is data (v2, unchanged): counts and times joined by middle dots.
+    if (!t || n.parentElement.closest('#quota')) continue;
+    const words = t.split(/\s+/).filter((w) => /[a-z]{2,}/.test(w));
+    if (/\.\s/.test(t) || words.length > 4) bad.push(t);
+  }
+  ok(!bad.length, `${where} · no sentence${bad.length ? ` (${bad.join(' | ')})` : ''}`);
+  const values = [...document.querySelectorAll('main input')].map((i) => i.value).join(' ') + document.querySelector('main').textContent;
+  ok(!/PARKER|Fare|IRCTC/.test(values), `${where} · sms text not on screen`);
+}
+
+async function paste(clip) {
+  window.readClipboard = clip;
+  $('paste-button').click();
+  await until(() => !$('ticket').hidden || !$('ticket-form').hidden, 'ticket open');
+}
+
+// starts a paste and does not wait for a ticket (the cover cases).
+paste.start = async (clip) => {
+  window.readClipboard = clip;
+  $('paste-button').click();
+};
+
+async function cancel(where) {
+  $('cancel-button').click();
+  ok($('ticket').hidden && $('ticket-form').hidden && shown('trip-lists'), `${where} · cancel returns to the lists`);
+  ok(shown('dock-trips') && !shown('dock-ticket'), `${where} · cancel · dock type, paste ticket`);
+}
+
+async function run() {
+  // The real page: its body, then its scripts in order.
+  const page = await (await realFetch('../public/index.html')).text();
+  const doc = new DOMParser().parseFromString(page, 'text/html');
+  const main = document.importNode(doc.querySelector('main'), true);
+  document.body.prepend(main);
+  // the cover is a direct child of body, a sibling of main, as on the page.
+  document.body.append(document.importNode(doc.getElementById('cover'), true));
+  for (const src of ['../public/version.js', '../public/sms.js', '../public/ocr.js', '../public/app.js', '../public/passport.js']) await load(src);
+  window.ensurePush = async () => null;
+
+  // 1 · trips is home, empty
+  await until(() => shown('trips') && text('trip-lists').includes('upcoming'), 'trips home');
+  ok(document.querySelector('#tabs a[aria-current="page"]')?.dataset.view === 'trips', 'home · trips tab is current');
+  ok([...document.querySelectorAll('#tabs a')].map((a) => a.textContent).join(' ') === 'trips check passport', 'tabs · trips check passport');
+  ok(text('trip-lists').replace(/\s+/g, '') === 'upcoming·0past·0', 'home · upcoming 0 · past 0');
+  ok(shown('dock-trips') && text('type-button') === 'type' && text('photo-button') === 'photo' && text('paste-button') === 'paste ticket', 'home · dock type, photo, paste ticket');
+  ok($('photo-input').hidden && $('photo-input').accept === 'image/*', 'home · photo input hidden, images only');
+  laws('home');
+  if (SHOT === 'empty') return;
+
+  // 2 · paste the real sms: the read-out
+  await paste(async () => SMS);
+  ok(shown('ticket') && !shown('ticket-form'), 'paste · read-out shown');
+  ok(!shown('trip-lists'), 'paste · lists hidden');
+  ok(text('ticket-when') === '08 jun 2038 · 06:45', `paste · date and departure (${text('ticket-when')})`);
+  ok(text('ticket-train') === '12560', 'paste · train');
+  ok(text('ticket-stops') === 'LKO → BSB', 'paste · from → to');
+  ok(shown('ticket-upcoming') === ('2038-06-08' >= TODAY), 'paste · upcoming mark');
+  const r = rows();
+  ok(Object.keys(r).join(' ') === 'pnr status coach berth class', 'paste · rows in order');
+  ok(r.class.textContent === '2A' && r.pnr.textContent === '1000000030' && r.status.textContent === 'CNF', 'paste · class pnr status');
+  ok(r.coach.querySelector('.owed')?.textContent === 'owed ·' && r.berth.querySelector('.owed')?.textContent === 'owed ·', 'paste · coach and berth owed');
+  ok(shown('dock-ticket') && text('cancel-button') === 'cancel' && text('add-button') === 'add', 'paste · dock cancel, add');
+  ok(document.activeElement === $('ticket'), 'paste · focus on the read-out');
+  ok($('add-button').type === 'submit' && $('add-button').form === $('ticket-form'), 'paste · add is the form submit button');
+  laws('read-out');
+  if (SHOT === 'readout') return;
+  await cancel('read-out');
+  ok(document.activeElement === $('paste-button'), 'cancel · focus on paste ticket');
+
+  // 3 · no ticket: junk, empty, refused
+  for (const [name, clip] of [
+    ['junk', async () => 'see you at 7, bring the cake'],
+    ['empty', async () => ''],
+    ['refused', async () => { throw new DOMException('denied', 'NotAllowedError'); }],
+    ['no clipboard', () => navigator.nope.readText()],
+  ]) {
+    await paste(clip);
+    ok(shown('ticket-form') && !shown('ticket'), `${name} · form shown`);
+    ok(shown('no-ticket') && text('no-ticket') === 'no ticket', `${name} · no ticket mark`);
+    ok(document.activeElement === $('ticket-form'), `${name} · focus on the form`);
+    laws(name);
+    if (SHOT === 'form' && name === 'refused') return;
+    await cancel(name);
+  }
+
+  // a partial sms fills what it has
+  await paste(async () => 'PNR:1000000009,Trn: 13151 is running late by 02:05 hrs');
+  ok(shown('ticket-form') && $('t-train').value === '13151' && $('t-pnr').value === '1000000009' && $('t-from').value === '', 'partial · form filled with what parsed');
+  await cancel('partial');
+
+  // 3b · a screenshot: copied (a Blob on the clipboard) or picked with photo.
+  // The OCR is faked here; test/private/ocr.html runs the real one on real screenshots.
+  const SCREEN = 'GAYA HW AC EXP (12369) PNR: 1000000031\n14:05 | (ANVT) \u2014 05h 50m \u2014 19:55 | (HW)\nSun, 14 Mar Sun, 14 Mar\nSTATUS: BOOKED Boarding Station: Anand Vihar Trm (ANVT)\n1 Adult | 0 Child | AC 2 Tier (2A) | General\nPassenger Information\n1 MAY PARKER 18 yrs | Male\nBooking Status Current\nCNF Status\nCNF\n';
+  const realOcr = window.readImageText;
+  let ocrGo;
+  let ocrGot = null;
+  let ocrOpts = null;
+  window.readImageText = (image, opts) => { ocrGot = image; ocrOpts = opts; return new Promise((r) => { ocrGo = () => r(SCREEN); }); };
+  const png = new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' });
+  window.readClipboard = async () => png;
+  const siblings = () => [...document.body.children].filter((n) => n !== $('cover'));
+  const lineState = () => [...$('cover-lines').children].map((l) => (l.hasAttribute('data-now') ? 'n' : l.hasAttribute('data-done') ? 'd' : '.')).join('');
+  const coverWords = () => [...$('cover').querySelectorAll('*')].filter((n) => !n.hidden && n.children.length === 0 && n.textContent.trim()).map((n) => n.textContent.trim());
+  $('paste-button').click();
+  await until(() => coverShown(), 'cover · up while the image is read');
+  ok($('cover').parentElement === document.body, 'cover · a direct child of body');
+  ok(siblings().every((n) => n.inert), `cover · every sibling inert (${siblings().filter((n) => !n.inert).map((n) => n.tagName).join(' ')})`);
+  ok(!$('cover').inert && !$('cover-out').closest('[inert]'), 'cover · the way out is live');
+  ok(document.activeElement === $('cover-out') && text('cover-out') === 'cancel', 'cover · focus on cancel');
+  ok($('cover').querySelector('.wf-cover-head').getAttribute('role') === 'status' && !$('cover').hasAttribute('role'), 'cover · role status on the head only');
+  ok(text('put-mark') === '', 'cover · no dock mark under it');
+  ok($(($('cover-out').getAttribute('aria-describedby') || 'none'))?.textContent === 'reading', 'cover · cancel is described by the word, so focus says reading');
+  const cs = getComputedStyle($('cover'));
+  const box = $('cover').getBoundingClientRect();
+  ok(cs.position === 'fixed' && box.top === 0 && box.left === 0 && box.width === innerWidth && box.height === innerHeight, 'cover · the whole screen');
+  ok(cs.backgroundColor === getComputedStyle(document.body).backgroundColor && cs.opacity === '1', 'cover · opaque paper');
+  ok(parseInt(cs.zIndex, 10) > parseInt(getComputedStyle($('dock')).zIndex, 10), 'cover · above the dock');
+  ok(document.elementFromPoint(innerWidth / 2, innerHeight - 20)?.closest('#cover'), 'cover · nothing of the page draws over it');
+  ok(getComputedStyle(document.documentElement).overflowY === 'hidden' && getComputedStyle($('cover')).overscrollBehaviorY === 'contain', 'cover · the page under it does not scroll');
+  ok(text('cover-num') === '' && !shown('cover-num') && $('cover').hasAttribute('data-walk'), 'cover · no number before progress, the walk');
+  ok($('cover-lines').children.length === 14 && lineState() === '..............', 'cover · 14 dotted lines');
+  ok(coverWords().join(' ') === 'reading cancel', `cover · only the word and the label (${coverWords().join(' ')})`);
+  ok(getComputedStyle($('cover-lines').children[0], '::before').borderTopStyle === 'dotted', 'cover · a line is dotted');
+  ok(!document.querySelector('[style]'), 'cover · no inline style anywhere');
+  ok($('paste-button').disabled && $('photo-button').disabled, 'image · dock off while reading');
+  if (SHOT === 'walk') return;
+  // a status before the text read gives no number
+  ocrOpts.progress({ status: 'loading language traineddata', progress: 0.5 });
+  ok(!shown('cover-num') && $('cover').hasAttribute('data-walk'), 'cover · no number for the language data');
+  ocrOpts.progress({ status: 'recognizing text', progress: 0.5 });
+  ok(text('cover-num') === '50%' && !$('cover').hasAttribute('data-walk'), `cover · the real number (${text('cover-num')})`);
+  ok(lineState() === 'dddddddn......', `cover · 7 lines done, the 8th now (${lineState()})`);
+  ok(getComputedStyle($('cover-lines').children[0], '::before').borderTopStyle === 'solid', 'cover · a done line is solid');
+  ok(coverWords().join(' ') === 'reading 50% cancel', 'cover · the word, the number, the label');
+  if (SHOT === 'cover') return;
+  {
+    // the same percent again does not touch the status region: no repeat for a reader
+    const watch = new MutationObserver(() => {});
+    watch.observe($('cover').querySelector('.wf-cover-head'), { subtree: true, childList: true, characterData: true, attributes: true });
+    ocrOpts.progress({ status: 'recognizing text', progress: 0.505 });
+    const same = watch.takeRecords().length;
+    ocrOpts.progress({ status: 'recognizing text', progress: 0.52 });
+    const moved = watch.takeRecords().length;
+    watch.disconnect();
+    ok(same === 0 && moved > 0 && text('cover-num') === '52%', `cover · the number is written only when it changes (${same} ${moved})`);
+  }
+  ocrOpts.progress({ status: 'recognizing text', progress: 0.999 });
+  ok(text('cover-num') === '99%' && lineState() === 'dddddddddddddn', `cover · never 100 before done (${text('cover-num')} ${lineState()})`);
+  ocrGo();
+  await until(() => !$('ticket').hidden || !$('ticket-form').hidden, 'image · ticket open');
+  ok(!coverShown(), 'cover · down when the read ends');
+  ok(![...document.querySelectorAll('[inert]')].length, 'cover · nothing inert after');
+  ok(getComputedStyle(document.documentElement).overflowY === 'visible', 'cover · the page scrolls again after');
+  ok(ocrGot === png, 'image · the clipboard image goes to the reader');
+  ok(ocrOpts.signal instanceof AbortSignal && !ocrOpts.signal.aborted, 'image · the reader gets a cancel signal');
+  ok(shown('ticket') && text('ticket-train') === '12369' && text('ticket-stops') === 'ANVT → HW', `image · read-out (${text('ticket-train')} ${text('ticket-stops')})`);
+  ok(document.activeElement === $('ticket'), 'image · focus on the read-out');
+  ok(rows().pnr.textContent === '1000000031' && rows().class.textContent === '2A' && rows().status.textContent === 'CNF', 'image · pnr class status');
+  ok(text('put-mark') === '', 'image · no dock mark');
+  laws('image');
+  ok(!/PARKER|Passenger|BOOKED/.test(document.querySelector('main').textContent), 'image · screen text not on screen');
+  await cancel('image');
+
+  // cancel: the read ends, the cover comes down, nothing opens, focus back
+  ocrGo = null;
+  await paste.start(async () => png);
+  await until(() => coverShown(), 'cancel · cover up');
+  ok(text('cover-num') === '' && $('cover').hasAttribute('data-walk'), 'cancel · the walk with no progress');
+  const late = ocrGo;
+  $('cover-out').click();
+  await until(() => !coverShown(), 'cancel · cover down');
+  ok(ocrOpts.signal.aborted, 'cancel · the reader is told to stop');
+  ok($('ticket').hidden && $('ticket-form').hidden && shown('trip-lists'), 'cancel · nothing opens');
+  ok(!shown('no-ticket') && text('put-mark') === '', 'cancel · no no ticket mark');
+  ok(![...document.querySelectorAll('[inert]')].length, 'cancel · nothing inert after');
+  ok(!$('paste-button').disabled && !$('photo-button').disabled && shown('dock-trips'), 'cancel · the dock is live again');
+  ok(document.activeElement === $('paste-button'), 'cancel · focus back on paste ticket');
+  late();
+  await wait(100);
+  ok($('ticket').hidden && $('ticket-form').hidden && shown('trip-lists'), 'cancel · a late result is dropped');
+  // a log from a read that is no longer live is dropped: the dead cover stays clean
+  const oldLog = ocrOpts.progress;
+  oldLog({ status: 'recognizing text', progress: 0.3 });
+  ok(text('cover-num') === '' && $('cover').hasAttribute('data-walk') && lineState() === '..............', `cancel · a late log leaves the dead cover clean (${text('cover-num')} ${lineState()})`);
+
+  // Escape on the cover works as cancel
+  ocrGo = null;
+  await paste.start(async () => png);
+  await until(() => coverShown() && ocrGo, 'escape · cover up');
+  $('cover-out').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  await until(() => !coverShown(), 'escape · cover down');
+  ok(ocrOpts.signal.aborted && $('ticket').hidden && $('ticket-form').hidden && document.activeElement === $('paste-button'), 'escape · the read ends, nothing opens, focus back');
+  ocrGo();
+  await wait(50);
+
+  // cancel from photo: focus goes back to photo
+  ocrGo = null;
+  {
+    const picked = new DataTransfer();
+    picked.items.add(new File([png], 'shot.png', { type: 'image/png' }));
+    $('photo-input').files = picked.files;
+    $('photo-input').dispatchEvent(new Event('change'));
+  }
+  await until(() => coverShown(), 'photo cancel · cover up');
+  ok(document.activeElement === $('cover-out'), 'photo cancel · focus on cancel');
+  // the cancelled read's log never shows on the next read's cover
+  oldLog({ status: 'recognizing text', progress: 0.8 });
+  ok(text('cover-num') === '' && !shown('cover-num') && $('cover').hasAttribute('data-walk') && lineState() === '..............', `photo cancel · an old read's log is dropped (${text('cover-num')} ${lineState()})`);
+  $('cover-out').click();
+  await until(() => !coverShown(), 'photo cancel · cover down');
+  ok(document.activeElement === $('photo-button'), 'photo cancel · focus back on photo');
+  ok($('ticket').hidden && $('ticket-form').hidden, 'photo cancel · nothing opens');
+
+  // the real reader, cancelled before its script loads: it rejects and makes no worker
+  {
+    const control = new AbortController();
+    control.abort();
+    let threw = false;
+    try { await realOcr(png, { signal: control.signal }); } catch { threw = true; }
+    ok(threw, 'ocr.js · an aborted signal rejects at once');
+  }
+  // the real reader, cancelled while its script loads: no worker is started after the load
+  {
+    const head = document.head;
+    let held = null;
+    head.append = (node) => { held = node; }; // the script tag is held: a slow load
+    const control = new AbortController();
+    let workers = 0;
+    let settled = null;
+    const reading = realOcr(png, { signal: control.signal }).then(() => { settled = 'read'; }, () => { settled = 'rejected'; });
+    await until(() => held, 'ocr.js · the script load starts');
+    ok(held && held.src.endsWith('/ocr/tesseract.min.js') && settled === null, 'ocr.js · held while its script loads');
+    control.abort();
+    window.Tesseract = { createWorker: () => { workers += 1; return new Promise(() => {}); } };
+    held.onload();
+    await Promise.race([reading, wait(2000)]);
+    ok(settled === 'rejected' && workers === 0, `ocr.js · a cancel during the script load starts no worker (${settled} ${workers})`);
+    delete head.append;
+    delete window.Tesseract;
+    ocrLoad = null;
+  }
+
+  window.readImageText = async () => { throw new Error('no ocr'); };
+  await paste(async () => png);
+  ok(shown('ticket-form') && shown('no-ticket'), 'image · reader fails · no ticket form');
+  ok(!coverShown() && ![...document.querySelectorAll('[inert]')].length, 'image · reader fails · cover down, nothing inert');
+  ok(document.activeElement === $('ticket-form'), 'image · reader fails · focus on the form');
+  ok(text('put-mark') === '', 'image · reader fails · no dock mark');
+  await cancel('image fails');
+
+  // a reader that throws before it gives a promise: the same
+  window.readImageText = () => { throw new Error('sync'); };
+  await paste(async () => png);
+  ok(shown('ticket-form') && shown('no-ticket') && !coverShown() && ![...document.querySelectorAll('[inert]')].length, 'image · reader throws · no ticket form, cover down');
+  await cancel('image throws');
+
+  window.readImageText = async () => SCREEN;
+  const file = new File([png], 'shot.png', { type: 'image/png' });
+  const picked = new DataTransfer();
+  picked.items.add(file);
+  $('photo-input').files = picked.files;
+  $('photo-input').dispatchEvent(new Event('change'));
+  await until(() => !$('ticket').hidden || !$('ticket-form').hidden, 'photo · ticket open');
+  ok(shown('ticket') && text('ticket-train') === '12369', 'photo · read-out');
+  ok($('photo-input').value === '', 'photo · input emptied, the same shot can be picked again');
+  await cancel('photo');
+
+  // the view is left under the cover: the result is dropped, focus lands on the current tab
+  window.readImageText = (image, opts) => { ocrOpts = opts; return new Promise((r) => { ocrGo = () => r(SCREEN); }); };
+  ocrGo = null;
+  await paste.start(async () => png);
+  await until(() => coverShown() && ocrGo, 'left · cover up');
+  location.hash = '#check';
+  await until(() => shown('check-view'), 'left · check under the cover');
+  ocrGo();
+  await until(() => !coverShown(), 'left · cover down');
+  await wait(50);
+  const tab = document.querySelector('#tabs a[aria-current="page"]');
+  ok(document.activeElement === tab && tab.dataset.view === 'check', `left · focus on the check tab (${document.activeElement.id || document.activeElement.tagName})`);
+  ok($('ticket').hidden && $('ticket-form').hidden, 'left · nothing opens');
+  location.hash = '';
+  await until(() => shown('trips') && shown('dock-trips'), 'left · trips again');
+
+  // the open step throws after the read: focus is not left on the hidden cancel
+  {
+    const realOpen = window.openTicket;
+    window.openTicket = () => { throw new Error('open'); };
+    window.readImageText = async () => SCREEN;
+    const swallow = (e) => e.preventDefault();
+    window.addEventListener('unhandledrejection', swallow);
+    await paste.start(async () => png);
+    await until(() => !$('paste-button').disabled && !coverShown(), 'open throws · cover down');
+    await wait(50);
+    ok(document.activeElement === $('paste-button'), `open throws · focus back on paste ticket (${document.activeElement.id || document.activeElement.tagName})`);
+    ok(![...document.querySelectorAll('[inert]')].length, 'open throws · nothing inert');
+    window.openTicket = realOpen;
+    window.removeEventListener('unhandledrejection', swallow);
+    fillTicket({});
+  }
+  window.readImageText = realOcr;
+
+  // 4 · type, add with nothing: needed marks
+  $('type-button').click();
+  ok(shown('ticket-form') && !shown('no-ticket'), 'type · form without no ticket mark');
+  $('add-button').click();
+  await wait(50);
+  ok(['t-train', 't-date', 't-from', 't-to'].every((id) => document.querySelector(`label[for="${id}"]`).dataset.mark === 'needed'), 'type · empty add flags needed');
+  ok(posts.length === 0, 'type · nothing posted');
+  // a refusal from the Worker is a one-word mark
+  Object.assign($('t-train'), { value: '12560' });
+  $('t-date').value = '2038-06-08';
+  $('t-from').value = 'sc';
+  $('t-to').value = 'ypr';
+  postAnswer = () => [429, { error: { code: 'RATE_LIMITED' } }];
+  $('add-button').click();
+  await until(() => text('put-mark') === 'throttled', 'throttled mark');
+  postAnswer = () => [400, { error: { code: 'BAD_STOPS' } }];
+  $('add-button').click();
+  await until(() => document.querySelector('label[for="t-from"]').dataset.mark === 'needed', 'bad stops flag');
+  postAnswer = null;
+  posts = [];
+  laws('type errors');
+  await cancel('type');
+
+  // 5 · add from the read-out: lands on trips, the new row marked
+  store = [{ id: 'bbbbbbbbbbbb', train: '12301', date: '2038-06-09', boardDate: null, from: 'NDLS', to: 'KOAA', cls: '3A', past: false, watch: null, fill: null }];
+  await paste(async () => SMS);
+  $('add-button').click();
+  await until(() => shown('trip-lists') && document.querySelector('a[href="#trip/aaaaaaaaaaaa"]'), 'added row');
+  ok(posts.length === 1 && JSON.stringify(posts[0]) === JSON.stringify({ train: '12560', date: '2038-06-08', from: 'LKO', to: 'BSB', pnr: '1000000030', cls: '2A', coach: '', berth: '', status: 'CNF' }), `add · body ${JSON.stringify(posts[0])}`);
+  const added = document.querySelector('a[href="#trip/aaaaaaaaaaaa"] .mark.new');
+  ok(added && added.textContent === 'new' && added.classList.contains('on'), 'add · new mark on the added row');
+  ok(!document.querySelector('a[href="#trip/bbbbbbbbbbbb"] .mark.new'), 'add · no mark on the other row');
+  ok(document.querySelectorAll('.mark.new').length === 1, 'add · one new mark');
+  ok(document.querySelector('a[href="#trip/aaaaaaaaaaaa"] .n')?.textContent === '12560' && parseFloat(getComputedStyle(document.querySelector('.trip-row .n')).fontSize) === 20, 'add · train number 20px');
+  ok(shown('dock-trips') && !shown('ticket') && !shown('ticket-form'), 'add · back on trips, dock paste ticket');
+  ok(location.hash === '' || location.hash === '#', 'add · trips is the view');
+  ok(document.activeElement === document.querySelector('a.trip-row.is-new'), 'add · focus on the new row');
+  laws('added');
+  if (SHOT === 'added') return;
+
+  // the same ticket again: added before
+  await paste(async () => SMS);
+  $('add-button').click();
+  await until(() => document.querySelector('a[href="#trip/aaaaaaaaaaaa"] .mark.new')?.textContent === 'added before', 'added before mark');
+  ok(store.length === 2, 'added before · no second trip');
+
+  // 6 · check: train and date only, one chip per upcoming trip
+  location.hash = '#check';
+  await until(() => shown('check-view') && $('trip-chips').children.length === 2, 'check chips');
+  ok(document.querySelector('#tabs a[aria-current="page"]')?.dataset.view === 'check', 'check · tab current');
+  ok(shown('dock-check') && !shown('dock-trips') && text('check-button') === 'check', 'check · dock check only');
+  const visible = [...document.querySelectorAll('#check input')].filter((i) => i.type !== 'hidden').map((i) => i.id).join(' ');
+  ok(visible === 'train date', `check · only train and date (${visible})`);
+  ok(!$('sms') && !$('sms-fill') && !document.querySelector('#check-view #add-button'), 'check · no sms, fill or add');
+  const chip = [...$('trip-chips').children].find((b) => b.textContent === '12560 · 08 jun');
+  ok(chip && chip.getAttribute('aria-pressed') === 'false', 'check · chip 12560 · 08 jun, dotted');
+  chip.click();
+  ok($('train').value === '12560' && $('date').value === '2038-06-08' && $('from').value === 'LKO' && $('to').value === 'BSB' && $('cls').value === '2A', 'check · chip fills train, date, stops, class');
+  ok(chip.getAttribute('aria-pressed') === 'true', 'check · chip solid');
+  $('train').value = '12561';
+  $('train').dispatchEvent(new Event('input', { bubbles: true }));
+  ok(chip.getAttribute('aria-pressed') === 'false' && $('from').value === '', 'check · typing clears the chip');
+  chip.click();
+  laws('check');
+  if (SHOT === 'check') return;
+
+  // the check itself is as before: the start day moves once, my stops and the seat show
+  $('check-button').click();
+  await until(() => shown('result'), 'check result');
+  ok(lives.join(' ') === '2038-06-08 2038-06-07', `check · moved to the start day (${lives.join(' ')})`);
+  ok(document.querySelector('label[for="date"]').dataset.mark === 'moved', 'check · moved mark on date');
+  ok(text('result').includes('my stops') && text('result').includes('Lucknow (LKO)') && text('result').includes('Varanasi (BSB)'), 'check · my stops from the chip');
+  ok([...document.querySelectorAll('#result .seat dd')].map((d) => d.textContent).join(' ') === '2A 1000000030', 'check · seat line from the chip, pnr stored');
+  ok(shown('quota') && text('quota').includes('97 / 100 left this month'), 'check · quota line');
+  laws('check result');
+
+  // 7 · leaving trips dropped the new mark
+  location.hash = '';
+  await until(() => shown('trips') && document.querySelector('a[href="#trip/aaaaaaaaaaaa"]'), 'back to trips');
+  ok(!document.querySelector('.mark.new'), 'leave · new mark gone');
+
+  // a trips round trip keeps the check marks and the result
+  location.hash = '#check';
+  await until(() => shown('check-view') && shown('result'), 'back to check');
+  ok(document.querySelector('label[for="date"]').dataset.mark === 'moved', 'round trip · moved mark kept');
+  // refresh keeps the result's own stops and seat, after a keystroke in train
+  $('train').dispatchEvent(new Event('input', { bubbles: true }));
+  const before = lives.length;
+  $('refresh-button').click();
+  await until(() => lives.length === before + 1 && shown('result') && !$('check-button').disabled, 'refresh');
+  ok(text('result').includes('my stops') && [...document.querySelectorAll('#result .seat dd')].map((d) => d.textContent).join(' ') === '2A 1000000030', 'refresh · my stops and seat kept');
+  location.hash = '';
+  await until(() => shown('trips') && shown('dock-trips'), 'trips again');
+
+  location.hash = '#passport';
+  await until(() => shown('passport'), 'passport');
+  ok($('dock').hidden, 'passport · no dock');
+  location.hash = '#trips';
+  await until(() => shown('trips') && shown('dock-trips'), '#trips alias');
+  ok(document.querySelector('#tabs a[aria-current="page"]')?.dataset.view === 'trips', '#trips · alias of home');
+  location.hash = '#trip/bbbbbbbbbbbb';
+  await until(() => shown('trip') && $('dock').hidden, 'one trip, no dock');
+
+  // 8 · a paste or an add still waiting when the view changes
+  location.hash = '';
+  await until(() => shown('trips') && shown('dock-trips'), 'trips for the race');
+  let release;
+  window.readClipboard = () => new Promise((r) => { release = r; });
+  $('paste-button').click();
+  ok($('paste-button').disabled && $('type-button').disabled && $('photo-button').disabled, 'race · dock off while the clipboard is read');
+  location.hash = '#check';
+  await until(() => shown('check-view') && shown('dock-check'), 'race · check');
+  release(SMS);
+  await wait(60);
+  ok(shown('dock-check') && !shown('dock-ticket') && !shown('dock-trips'), 'race · late paste · check keeps its dock');
+  location.hash = '';
+  await until(() => shown('trips') && shown('dock-trips'), 'race · trips');
+  ok($('ticket').hidden && $('ticket-form').hidden && !$('paste-button').disabled, 'race · late paste · no ticket open');
+
+  // a typed trip, the POST slow, check tapped before the answer
+  $('type-button').click();
+  Object.assign($('t-train'), { value: '12309' });
+  $('t-date').value = '2038-01-15';
+  $('t-from').value = 'RJPB';
+  $('t-to').value = 'NDLS';
+  let open;
+  postGate = new Promise((r) => { open = r; });
+  postAnswer = (body) => {
+    const trip = { id: 'cccccccccccc', train: body.train, date: body.date, boardDate: null, from: body.from, to: body.to, cls: null, coach: null, past: false, watch: null, fill: null };
+    store.push(trip);
+    return [200, { trip }];
+  };
+  posts = [];
+  $('ticket-form').requestSubmit();
+  await wait(20);
+  ok(posts.length === 1 && $('add-button').disabled && $('cancel-button').disabled, 'race · go key adds, dock off while adding');
+  location.hash = '#check';
+  await until(() => shown('check-view') && shown('dock-check'), 'race · check during add');
+  open();
+  postGate = null;
+  await until(() => [...$('trip-chips').children].some((b) => b.textContent === '12309 · 15 jan'), 'race · new chip on check');
+  ok(shown('dock-check') && !shown('dock-trips') && !shown('dock-ticket'), 'race · late add · check keeps its dock');
+  ok(newMark === null, 'race · late add · no new mark');
+  location.hash = '';
+  await until(() => shown('trips') && document.querySelector('a[href="#trip/cccccccccccc"]'), 'race · trips after late add');
+  ok(!document.querySelector('.mark.new'), 'race · late add · no mark on trips');
+
+  // a refusal that arrives on passport opens nothing
+  $('type-button').click();
+  Object.assign($('t-train'), { value: '12309' });
+  $('t-date').value = '2038-01-06';
+  $('t-from').value = 'RJPB';
+  $('t-to').value = 'XXX';
+  postGate = new Promise((r) => { open = r; });
+  postAnswer = () => [400, { error: { code: 'BAD_STOPS' } }];
+  $('add-button').click();
+  location.hash = '#passport';
+  await until(() => shown('passport'), 'race · passport');
+  open();
+  postGate = null;
+  await wait(60);
+  ok($('dock').hidden, 'race · late refusal · passport has no dock');
+  postAnswer = null;
+
+  // a picked chip whose trip is gone clears its hidden fields
+  location.hash = '#check';
+  await until(() => [...$('trip-chips').children].some((b) => b.dataset.id === 'cccccccccccc'), 'race · chips');
+  [...$('trip-chips').children].find((b) => b.dataset.id === 'cccccccccccc').click();
+  store = store.filter((t) => t.id !== 'cccccccccccc');
+  document.dispatchEvent(new Event('visibilitychange'));
+  await until(() => ![...$('trip-chips').children].some((b) => b.dataset.id === 'cccccccccccc'), 'removed chip');
+  ok($('from').value === '' && $('to').value === '' && shown('check-view'), 'chips · removed trip clears my stops');
+
+  // 9 · the seat: the same ticket updates its trip, a partial sms with a known pnr
+  location.hash = '';
+  await until(() => shown('trips') && shown('dock-trips'), 'seat · trips');
+  store = [];
+  await paste(async () => SMS);
+  $('add-button').click();
+  await until(() => document.querySelector('a[href="#trip/aaaaaaaaaaaa"] .mark.new')?.textContent === 'new', 'seat · added');
+  const row = () => document.querySelector('a[href="#trip/aaaaaaaaaaaa"]');
+  const ends = (a) => [...a.querySelector('.line:last-child').children].map((n) => n.textContent);
+  ok(ends(row())[1] === '1000000030' && row().querySelector('.line:last-child .pnr'), `row · pnr at the right end (${ends(row()).join(' | ')})`);
+  ok(!row().querySelector('.mark.booking'), 'row · CNF shows no status mark');
+  // the chart sms of the same ticket: coach and berth, same pnr, one trip
+  const CHART = 'PNR-1000000030\nTrn:12560\nDt:08-06-38\nFrm LKO to BSB\nCls:2A\nP1-A2,27\nBoarding allowed from LKO only\nChart Prepared';
+  await paste(async () => CHART);
+  ok(shown('ticket'), 'chart · read-out');
+  $('add-button').click();
+  await until(() => row()?.querySelector('.mark.new')?.textContent === 'updated', 'updated mark');
+  ok(store.length === 1 && store[0].coach === 'A2' && store[0].berth === '27', 'updated · one trip, seat stored');
+  ok(ends(row())[0] === 'LKO → BSB · 2A · A2 · 27', `row · seat after the class (${ends(row())[0]})`);
+  // the same ticket a third time, nothing new: added before
+  await paste(async () => CHART);
+  $('add-button').click();
+  await until(() => row()?.querySelector('.mark.new')?.textContent === 'added before', 'added before after update');
+  ok(store.length === 1, 'pasted three times · one trip');
+  // a boarding change: pnr, new station and date only; the stored trip fills the rest
+  const MOVE = 'Boarding Station for PNR 1000000030 has been changed successfully. Your new Boarding Station LUCKNOW JN - LJN. Your new Boarding Date 08-Jun-38 07:05-IRCTC';
+  await paste(async () => MOVE);
+  ok(shown('ticket') && !shown('ticket-form') && !shown('no-ticket'), 'partial known pnr · read-out, no no-ticket mark');
+  ok(text('ticket-train') === '12560' && text('ticket-stops') === 'LJN → BSB', `partial known pnr · train and new from (${text('ticket-stops')})`);
+  const pr = rows();
+  ok(Object.keys(pr).map((k) => `${k} ${pr[k].textContent}`).join(' | ') === 'pnr 1000000030 | status CNF | coach A2 | berth 27 | class 2A', 'partial known pnr · rows from the trip');
+  laws('partial known pnr');
+  posts = [];
+  $('add-button').click();
+  await until(() => row()?.querySelector('.mark.new')?.textContent === 'updated', 'partial · updated');
+  ok(posts[0]?.from === 'LJN' && posts[0]?.pnr === '1000000030' && store.length === 1 && store[0].from === 'LJN', 'partial known pnr · add updates that trip');
+  // an unknown pnr: the typed form, no ticket
+  await paste(async () => MOVE.replace('1000000030', '1000000031'));
+  ok(shown('ticket-form') && shown('no-ticket') && $('t-pnr').value === '1000000031' && $('t-train').value === '', 'partial unknown pnr · form, no ticket');
+  await cancel('partial unknown pnr');
+
+  // 10 · rows: the pnr, a live delay, a status that is not CNF, past rows
+  const plan = [{ id: 'start', at: '2038-06-06T18:30:00.000Z', done: false }, ...['board -24h', 'board -2h', 'board -30m', 'board +5m', 'dest -2h', 'dest -30m', 'dest +5m'].map((id) => ({ id, at: null, done: false }))];
+  Object.assign(store[0], { watch: { checked: false, firstAt: '2038-06-06T18:30:00.000Z', nextAt: '2038-06-06T18:30:00.000Z' }, plan });
+  store.push(
+    { id: 'dddddddddddd', train: '15910', date: '2038-09-14', boardDate: null, from: 'RJPB', to: 'SDAH', pnr: '1000000013', cls: '3A', coach: null, berth: null, status: 'RLWL 1', liveDelay: 12, past: false, watch: null, fill: null },
+    { id: 'eeeeeeeeeeee', train: '12310', date: '2015-05-14', boardDate: null, from: 'NDLS', to: 'RJPB', pnr: null, cls: '2A', past: true, watch: null, fill: 'none', minutes: 2380, minutesKind: 'scheduled', km: 2365, delay: null,
+      halts: [{ code: 'NDLS', sd: '2015-05-14T14:50:00Z', arrived: false }, { code: 'RJPB', sa: '2015-05-16T06:30:00Z', arrived: false }] },
+    { id: 'ffffffffffff', train: '12310', date: '2015-05-20', boardDate: null, from: 'NDLS', to: 'RJPB', pnr: null, cls: '2A', past: true, watch: null, fill: 'queued', delay: null },
+  );
+  await renderTrips();
+  const d = document.querySelector('a[href="#trip/dddddddddddd"]');
+  ok(ends(d).join(' | ') === 'RJPB → SDAH · 3A · 1000000013 | +12m', `row · live delay keeps the right, pnr ends the left (${ends(d).join(' | ')})`);
+  const booking = d.querySelector('.mark.booking');
+  ok(booking && booking.textContent === 'RLWL 1' && !booking.classList.contains('on') && getComputedStyle(booking).borderTopStyle === 'dotted', 'row · RLWL 1 as one dotted mark');
+  ok(ends(document.querySelector('a[href="#trip/eeeeeeeeeeee"]'))[1] === 'owed · delay', 'past row · owed · delay');
+  ok(ends(document.querySelector('a[href="#trip/ffffffffffff"]'))[1] === '', 'past row · nothing while queued');
+  laws('rows');
+
+  // 11 · one trip: the seat block first, then the head as before
+  location.hash = '#trip/aaaaaaaaaaaa';
+  await until(() => shown('trip') && $('trip').firstElementChild?.classList.contains('seat-block'), 'seat block');
+  const block = $('trip').firstElementChild;
+  ok(block.nextElementSibling?.classList.contains('trip-head'), 'trip · the head right under the seat block');
+  const num = block.querySelector('.pnr .num');
+  ok(num?.textContent === '1000000030', 'trip · pnr in the seat block');
+  ok(parseFloat(getComputedStyle(num).fontSize) === parseFloat(getComputedStyle(document.querySelector('.trip-head .num')).fontSize) && getComputedStyle(num).fontFamily === getComputedStyle(document.querySelector('.trip-head .num')).fontFamily, 'trip · pnr at the train number scale, mono');
+  const seatRows = [...block.querySelectorAll('.rows > div')].map((r) => `${r.querySelector('dt').textContent} ${r.querySelector('dd').textContent}`).join(' | ');
+  ok(seatRows === 'coach A2 | berth 27 | status CNF | class 2A', `trip · rows coach berth status class (${seatRows})`);
+  ok(document.querySelectorAll('#trip .cp').length === 8 && !document.querySelector('#trip .cp .owed'), 'trip · checkpoints ahead print nothing');
+  laws('trip');
+  if (SHOT === 'trip') return;
+  location.hash = '#trip/dddddddddddd';
+  await until(() => shown('trip') && $('trip').querySelector('.seat-block .num')?.textContent === '1000000013', 'seat block owed');
+  const owedRows = [...$('trip').querySelectorAll('.seat-block .rows > div')].map((r) => `${r.querySelector('dt').textContent} ${r.querySelector('dd').textContent}`).join(' | ');
+  ok(owedRows === 'coach owed · | berth owed · | status RLWL 1 | class 3A', `trip · owed for a missing value (${owedRows})`);
+  location.hash = '#trip/eeeeeeeeeeee';
+  await until(() => shown('trip') && $('trip').querySelector('.trip-head .num')?.textContent === '12310', 'past trip');
+  ok($('trip').querySelector('.seat-block .pnr .owed')?.textContent === 'owed ·', 'past trip · seat block with pnr owed');
+  const tables = [...$('trip').querySelectorAll('table')];
+  ok(tables.length === 2 && !tables[0].querySelector('th') && tables[1].querySelector('thead th'), 'past trip · no kind / value head, stops head kept');
+  laws('past trip');
+
+  await viewCases();
+}
+
+// 12 · the trip view: its buttons, offline keeps the drawn view, two draws draw it once.
+async function viewCases() {
+  const vtrip = (id, extra) => ({ id, train: '12301', name: 'MADE UP EXP', date: '2031-05-14', boardDate: null, from: 'HWH', to: 'NDLS', pnr: '1000000042', cls: '3A', coach: null, berth: null, status: 'CNF', past: false, watch: null, fill: null, halts: null, plan: null, ...extra });
+  const put = (t) => {
+    store = store.filter((x) => x.id !== t.id);
+    store.push(t);
+    return t;
+  };
+  const marks = () => [...$('trip').querySelectorAll('.trip-head .no .mark')].map((m) => m.textContent);
+  async function open(id) {
+    tripsCache = null;
+    if (location.hash === `#trip/${id}`) await route();
+    else {
+      location.hash = `#trip/${id}`;
+      await until(() => $('trip').dataset.id === id && $('trip').querySelector('.actions'), `open ${id}`);
+    }
+  }
+
+  put(vtrip('fa0000000001'));
+  await open('fa0000000001');
+  const labels = [...$('trip').querySelectorAll('button')].map((b) => b.textContent).join(' ');
+  ok(labels === 'watch test ping remove', `trip view · watch, test ping, remove only (${labels})`);
+  laws('trip view');
+
+  // offline after draw: the view stays, the mark offline
+  offline = true;
+  document.dispatchEvent(new Event('visibilitychange'));
+  await until(() => marks().includes('offline'), 'offline mark');
+  ok($('trip').querySelector('.seat-block') && $('trip').querySelector('.actions'), 'offline · the drawn view kept');
+  offline = false;
+  document.dispatchEvent(new Event('visibilitychange'));
+  await until(() => !marks().includes('offline'), 'offline mark gone');
+
+  // two draws of one trip at once, the list fetch slow: the view is drawn once
+  put(vtrip('fa000000000c'));
+  await open('fa000000000c');
+  let release;
+  listGate = new Promise((r) => { release = r; });
+  tripsCache = null;
+  const draws = [renderTrip('fa000000000c'), renderTrip('fa000000000c')];
+  await wait(100);
+  release();
+  listGate = null;
+  await Promise.all(draws);
+  const count = (sel) => $('trip').querySelectorAll(sel).length;
+  ok(count('.trip-head') === 1 && count('.actions') === 1 && count('.seat-block') === 1, `two draws at once · drawn once (${count('.trip-head')} ${count('.actions')} ${count('.seat-block')})`);
+  location.hash = '';
+  await until(() => shown('trips'), 'view · back to trips');
+}
+
+(async () => {
+  try {
+    await run();
+  } catch (err) {
+    out.push(`FAIL ${err && err.stack || err}`);
+  }
+  if (SHOT) {
+    $('out').remove();
+    document.title = 'ready';
+    return;
+  }
+  const bad = out.filter((l) => l.startsWith('FAIL'));
+  $('out').textContent = `${out.join('\n')}\n${bad.length ? `FAIL · ${bad.length} of ${out.length}` : `PASS · ${out.length} checks`}`;
+})();
+}
+</script>
+</body>

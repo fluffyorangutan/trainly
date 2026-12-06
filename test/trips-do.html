@@ -1,0 +1,445 @@
+<!doctype html>
+<!-- Runs the real Durable Object (src/watch.js) on a fake store, a fake clock and a
+     fake RailRadar, and counts every request (D-14 to D-16, D-21).
+     python3 -m http.server 8790 from the repo root, then open
+     http://127.0.0.1:8790/test/trips-do.html · the body says PASS or FAIL. -->
+<meta charset="utf-8">
+<script type="importmap">{ "imports": { "cloudflare:workers": "./stub-workers.js", "../VERSION": "./stub-version.js" } }</script>
+<body>running</body>
+<script type="module">
+import { Trainly } from '../src/watch.js';
+import '../src/worker.js';
+
+const H = 3600e3, M = 60e3, D = 24 * H;
+const T = (s) => Date.parse(s);
+const iso = (t) => new Date(t).toISOString();
+const clone = (v) => (v === undefined ? undefined : structuredClone(v));
+
+let NOW = T('2037-11-30T10:00:00+05:30');
+Date.now = () => NOW;
+
+class Store {
+  constructor() { this.m = new Map(); this.alarm = null; }
+  async get(k) { return clone(this.m.get(k)); }
+  async put(k, v) { this.m.set(k, clone(v)); }
+  async delete(k) { return this.m.delete(k); }
+  async list({ prefix }) { return new Map([...this.m].filter(([k]) => k.startsWith(prefix)).map(([k, v]) => [k, clone(v)])); }
+  async setAlarm(t) { this.alarm = t; }
+  async deleteAlarm() { this.alarm = null; }
+  async getAlarm() { return this.alarm; }
+}
+
+// ---------- fake RailRadar ----------
+let calls = [];
+let remaining = 100;
+let live = () => null; // (train, date) -> { status, body }
+const sched = {
+  train: { number: '12310', name: 'Rajdhani Express' },
+  route: [
+    { station: { code: 'NDLS', name: 'New Delhi' }, arrival: null, arrivalDay: null, departure: '22:20', departureDay: 1, distance: 0, isHalt: true },
+    { station: { code: 'CNB', name: 'Kanpur Central' }, arrival: '07:50', arrivalDay: 2, departure: '07:55', departureDay: 2, distance: 702.5, isHalt: true },
+    { station: { code: 'RJPB', name: 'Rajendra Nagar' }, arrival: '14:00', arrivalDay: 3, departure: null, departureDay: null, distance: 2365.4, isHalt: true },
+  ],
+};
+globalThis.fetch = async (url) => {
+  const u = new URL(url);
+  calls.push(u.pathname + u.search);
+  remaining--;
+  const headers = { 'Content-Type': 'application/json', 'X-RateLimit-Remaining-Month': String(remaining), 'X-RateLimit-Limit-Month': '100' };
+  const send = (status, body) => new Response(JSON.stringify(body), { status, headers });
+  const [, , , train, kind] = u.pathname.split('/');
+  if (kind === 'live') {
+    const a = live(train, u.searchParams.get('date'));
+    return a ? send(a.status, a.body) : send(404, { success: false, error: { code: 'NO_LIVE_DATA' } });
+  }
+  return send(200, { success: true, data: sched });
+};
+
+// A finished trip RJPB -> PURI, 10 min late at PURI.
+function doneTrip(date) {
+  const start = T(`${date}T06:00:00+05:30`);
+  return { status: 200, body: { success: true, data: {
+    trainNumber: '12277', trainName: 'Shatabdi Express', status: 'completed', delayMinutes: 10,
+    route: [
+      { stationCode: 'BBS', status: 'departed', scheduledDeparture: iso(start - H), actualDeparture: iso(start - H), distance: 0, provenance: 'observed' },
+      { stationCode: 'RJPB', status: 'departed', scheduledDeparture: iso(start), actualDeparture: iso(start + 5 * M), distance: 138, provenance: 'observed' },
+      { stationCode: 'CTC', status: 'departed', scheduledArrival: iso(start + 2 * H), actualArrival: iso(start + 2 * H + 8 * M), scheduledDeparture: iso(start + 2 * H + 2 * M), actualDeparture: iso(start + 2 * H + 10 * M), distance: 268, provenance: 'observed' },
+      { stationCode: 'PURI', status: 'at-station', scheduledArrival: iso(start + 5 * H), actualArrival: iso(start + 5 * H + 10 * M), distance: 500, provenance: 'observed' },
+    ] } } };
+}
+
+function make() {
+  const storage = new Store();
+  const obj = new Trainly({ storage, blockConcurrencyWhile: (f) => f() }, { RAILRADAR_API_KEY: 'k', RAILRADAR_BASE: 'https://rr.test' });
+  return { obj, storage };
+}
+
+// Fires due alarms until none is left before `until`.
+async function runUntil(env, until, max = 200) {
+  for (let i = 0; i < max; i++) {
+    const at = env.storage.alarm;
+    if (at === null || at > until) return;
+    NOW = Math.max(NOW, at);
+    await env.obj.alarm();
+  }
+  throw new Error('alarm loop');
+}
+async function runTo(env, until) {
+  await runUntil(env, until);
+  NOW = Math.max(NOW, until);
+}
+
+const out = [];
+const ok = (cond, name, extra = '') => out.push(`${cond ? 'ok' : 'BAD'} ${name}${extra ? ` (${extra})` : ''}`);
+const add = (env, t) => env.obj.addTrip({ cls: '', coach: '', ...t });
+
+try {
+  // A · a past trip 10 days back: one live request fills it.
+  {
+    NOW = T('2037-11-30T10:00:00+05:30'); calls = []; remaining = 100;
+    live = (train, date) => (date === '2037-11-20' ? doneTrip(date) : null);
+    const env = make();
+    const { trip } = await add(env, { train: '12277', date: '2037-11-20', from: 'RJPB', to: 'PURI' });
+    ok(trip.fill === 'queued' && trip.past, 'A queued');
+    await runUntil(env, NOW + 10 * M);
+    const { trip: t } = await env.obj.tripDetail(trip.id);
+    ok(calls.length === 1, 'A one request', calls.length);
+    ok(t.fill === 'done' && t.minutes === 305 && t.minutesKind === 'actual' && t.delay === 10 && t.km === 362, 'A filled', `${t.minutes} ${t.delay} ${t.km}`);
+    ok(t.halts.length === 3 && t.path.join() === 'RJPB,CTC,PURI', 'A halts');
+  }
+  // B · a trip 200 days back: one timetable request, real km, no delay.
+  {
+    NOW = T('2037-11-30T10:00:00+05:30'); calls = []; remaining = 100;
+    const env = make();
+    const { trip } = await add(env, { train: '12310', date: '2037-05-14', from: 'NDLS', to: 'RJPB' });
+    await runUntil(env, NOW + 10 * M);
+    const { trip: t } = await env.obj.tripDetail(trip.id);
+    ok(calls.length === 1 && calls[0].startsWith('/v1/trains/12310?'), 'B one timetable request', calls.join());
+    ok(t.fill === 'done' && t.source === 'schedule' && t.km === 2365 && t.minutes === 2380 && t.minutesKind === 'scheduled' && t.delay === null, 'B filled', `${t.km} ${t.minutes}`);
+  }
+  // C · ticket date is the boarding day: not running, moved one day back, then filled. Two requests.
+  {
+    NOW = T('2037-11-30T10:00:00+05:30'); calls = []; remaining = 100;
+    live = (train, date) => (date === '2037-11-17' ? doneTrip(date) : { status: 422, body: { success: false, error: { code: 'TRAIN_NOT_RUNNING', details: { runDays: ['tue'] } } } });
+    const env = make();
+    const { trip } = await add(env, { train: '12277', date: '2037-11-18', from: 'RJPB', to: 'PURI' });
+    await runUntil(env, NOW + 10 * M);
+    const { trip: t } = await env.obj.tripDetail(trip.id);
+    ok(calls.length === 2 && t.date === '2037-11-17' && t.moved === '2037-11-18' && t.fill === 'done', 'C moved and filled', `${calls.length} ${t.date}`);
+    const again = await add(env, { train: '12277', date: '2037-11-18', from: 'RJPB', to: 'PURI' });
+    ok(again.existed, 'C same ticket again is no double');
+  }
+  // D · 30 or fewer requests left: fills wait, live watches keep going (D-15).
+  {
+    NOW = T('2037-11-30T10:00:00+05:30'); calls = []; remaining = 100;
+    const env = make();
+    await env.obj.noteQuota({ monthRemaining: 30, monthLimit: 100 });
+    const { trip } = await add(env, { train: '12310', date: '2037-05-14', from: 'NDLS', to: 'RJPB' });
+    await runTo(env, NOW + 40 * D);
+    ok(calls.length === 0 && env.storage.alarm === null, 'D fill waits at 30, no blind retry', calls.length);
+    await env.obj.noteQuota({ monthRemaining: 97, monthLimit: 100 });
+    await runUntil(env, NOW + 10 * M);
+    ok(calls.length === 1, 'D runs once a new month shows', calls.length);
+    ok((await env.obj.tripDetail(trip.id)).trip.fill === 'done', 'D filled later');
+  }
+  // E · an upcoming trip: its watch starts the day before and fills the trip at the end.
+  // F · a second ticket (another pnr) on the same train and date shares every request.
+  {
+    NOW = T('2037-11-30T10:00:00+05:30'); calls = []; remaining = 100;
+    const DATE = '2037-12-05';
+    const BOARD = T(`${DATE}T16:00:00+05:30`);
+    const DEST = T('2037-12-06T08:30:00+05:30');
+    live = (train, date) => {
+      if (date !== DATE) return null;
+      const now = NOW;
+      const delay = now < BOARD - 3 * H ? 0 : now < BOARD ? 20 : 45;
+      const boardOut = BOARD + 20 * M;
+      const departed = now > boardOut;
+      const arriveAt = DEST + delay * M;
+      const arrived = now > arriveAt;
+      const near = departed && now > arriveAt - 50 * M;
+      return { status: 200, body: { success: true, data: {
+        trainNumber: '12301', trainName: 'Howrah Rajdhani', status: arrived ? 'completed' : departed ? 'running' : 'not-started', delayMinutes: delay,
+        nextHalt: departed ? { stationCode: near ? 'HWH' : 'DHN' } : null,
+        route: [
+          { stationCode: 'NDLS', status: departed ? 'departed' : 'upcoming', scheduledDeparture: iso(BOARD), actualDeparture: departed ? iso(boardOut) : null, distance: 0, provenance: 'observed' },
+          { stationCode: 'GAYA', status: departed ? 'departed' : 'upcoming', scheduledArrival: iso(BOARD + 4 * H), scheduledDeparture: iso(BOARD + 4 * H + 5 * M), distance: 465, provenance: 'observed' },
+          { stationCode: 'DHN', status: near ? 'departed' : 'upcoming', scheduledArrival: iso(DEST - 5 * H), distance: 990 },
+          { stationCode: 'HWH', status: arrived ? 'at-station' : 'upcoming', scheduledArrival: iso(DEST), actualArrival: arrived ? iso(arriveAt) : null, distance: 1384, provenance: 'observed' },
+        ] } } };
+    };
+    {
+      const solo = make();
+      await add(solo, { train: '12301', date: DATE, from: 'NDLS', to: 'HWH' });
+      const keep = NOW;
+      await runTo(solo, T('2037-12-10T00:00:00+05:30'));
+      ok(calls.length <= 10, 'E one trip budget', calls.length);
+      NOW = keep; calls = []; remaining = 100;
+    }
+    const env = make();
+    const { trip } = await add(env, { train: '12301', date: DATE, from: 'NDLS', to: 'HWH', pnr: '1000000101' });
+    ok(!trip.past && trip.watch && !trip.watch.checked, 'E watch armed');
+    ok(Date.parse(trip.watch.firstAt) === T(`${DATE}T00:00:00+05:30`) - D, 'E first look the day before', trip.watch.firstAt);
+    await runUntil(env, NOW + 3 * D);
+    ok(calls.length === 0, 'E nothing spent before the day before', calls.length);
+    const { trip: second, existed: secondExisted } = await add(env, { train: '12301', date: DATE, from: 'GAYA', to: 'HWH', pnr: '1000000102' });
+    ok(!secondExisted && second.id !== trip.id, 'F another pnr on the same train is a second trip');
+    await runTo(env, T('2037-12-10T00:00:00+05:30'));
+    const { trip: t } = await env.obj.tripDetail(trip.id);
+    const { trip: t2 } = await env.obj.tripDetail(second.id);
+    ok(calls.length <= 12, 'E budget for both trips', calls.length);
+    ok(!t.watch && t.past && t.fill === 'done' && t.delay === 45 && t.km === 1384 && t.minutesKind === 'actual', 'E filled from its watch', `${t.fill} ${t.delay} ${t.km}`);
+    ok(!t2.watch && t2.past && t2.fill === 'done' && t2.km === 919, 'F second trip filled too', `${t2.fill} ${t2.km}`);
+    ok(env.storage.alarm === null, 'E nothing left to do');
+  }
+  // G · the D-08 single watch becomes a trip.
+  {
+    NOW = T('2037-11-30T10:00:00+05:30');
+    const env = make();
+    await env.storage.put('watch', { train: '12301', date: '2037-12-05', from: 'NDLS', to: 'HWH', startedAt: NOW - H, nextAt: NOW + H, endAt: NOW + 5 * D, errors: 0, last: {}, done: [], snapshot: null, calls: 2 });
+    const { trips } = await env.obj.listTrips();
+    ok(trips.length === 1 && trips[0].watch?.checked && !(await env.storage.get('watch')), 'G migrated');
+  }
+  // H · added right after a check: the cached answer fills it, no request. I · no double.
+  {
+    NOW = T('2037-11-30T10:00:00+05:30'); calls = [];
+    const env = make();
+    const data = doneTrip('2037-11-28').body.data;
+    const { trip } = await env.obj.addTrip({ train: '12277', date: '2037-11-28', from: 'RJPB', to: 'PURI', cls: 'CC', coach: 'C4' }, data);
+    ok(trip.fill === 'done' && trip.delay === 10 && calls.length === 0, 'H cached fill, no request');
+    const again = await env.obj.addTrip({ train: '12277', date: '2037-11-28', from: 'RJPB', to: 'PURI', cls: 'CC', coach: 'C4' });
+    ok(again.existed && (await env.obj.listTrips()).trips.length === 1, 'I no double');
+    await env.obj.removeTrip(trip.id);
+    ok((await env.obj.listTrips()).trips.length === 0, 'I removed');
+  }
+  // J · watch off by hand: the trip waits until it has ended, then one fill.
+  {
+    NOW = T('2037-11-30T10:00:00+05:30'); calls = []; remaining = 100;
+    live = (train, date) => (date === '2037-12-02' ? doneTrip(date) : null);
+    const env = make();
+    const { trip } = await add(env, { train: '12277', date: '2037-12-02', from: 'RJPB', to: 'PURI' });
+    await env.obj.setWatch(trip.id, false);
+    await runUntil(env, T('2037-12-03T00:00:00+05:30'));
+    ok(calls.length === 0, 'J no request before it ends', calls.length);
+    await runTo(env, T('2037-12-06T00:00:00+05:30'));
+    const { trip: t } = await env.obj.tripDetail(trip.id);
+    ok(calls.length === 1 && t.fill === 'done' && t.past, 'J one fill after', `${calls.length} ${t.fill}`);
+  }
+  // K · 6 old trips at once: one request at a time, 15 s apart (10 a minute at most).
+  {
+    NOW = T('2037-11-30T10:00:00+05:30'); calls = []; remaining = 100;
+    const env = make();
+    const times = [];
+    const real = globalThis.fetch;
+    globalThis.fetch = async (url) => { times.push(NOW); return real(url); };
+    for (let i = 0; i < 6; i++) await add(env, { train: '12310', date: `2025-0${i + 1}-10`, from: 'NDLS', to: 'RJPB' });
+    await runTo(env, NOW + H);
+    globalThis.fetch = real;
+    const gaps = times.slice(1).map((t, i) => t - times[i]);
+    ok(calls.length === 6 && gaps.every((g) => g >= 15000), 'K fills spaced', `${calls.length} ${gaps.join(',')}`);
+  }
+  // L · RailRadar down: fills pause and back off, few requests in a day.
+  {
+    NOW = T('2037-11-30T10:00:00+05:30'); calls = []; remaining = 100;
+    const env = make();
+    const real = globalThis.fetch;
+    globalThis.fetch = async (url) => { calls.push(String(url)); return new Response('{}', { status: 503 }); };
+    for (let i = 0; i < 10; i++) await add(env, { train: '12310', date: `2025-0${(i % 9) + 1}-1${i}`, from: 'NDLS', to: 'RJPB' });
+    await runTo(env, NOW + D);
+    globalThis.fetch = real;
+    ok(calls.length <= 8, 'L outage backs off', calls.length);
+  }
+  // M · a stored count at 8: the watch stops without asking.
+  {
+    NOW = T('2037-12-04T10:00:00+05:30'); calls = []; remaining = 100;
+    const env = make();
+    await env.obj.noteQuota({ monthRemaining: 8, monthLimit: 100 });
+    const { trip } = await add(env, { train: '12301', date: '2037-12-05', from: 'NDLS', to: 'HWH' });
+    await runTo(env, NOW + 2 * H);
+    const { trip: t } = await env.obj.tripDetail(trip.id);
+    ok(calls.length === 0 && !t.watch, 'M watch stops at the reserve, no request', calls.length);
+  }
+  // N · an upcoming ticket date that is the boarding day: the watch moves to the start day.
+  {
+    NOW = T('2037-12-04T10:00:00+05:30'); calls = []; remaining = 100;
+    live = (train, date) => (date === '2037-12-04'
+      ? { status: 200, body: { success: true, data: { trainNumber: '12560', status: 'not-started', delayMinutes: 0, route: [
+          { stationCode: 'ANVT', status: 'upcoming', scheduledDeparture: iso(T('2037-12-04T20:00:00+05:30')) },
+          { stationCode: 'LKO', status: 'upcoming', scheduledArrival: iso(T('2037-12-05T20:00:00+05:30')), scheduledDeparture: iso(T('2037-12-05T20:10:00+05:30')) },
+          { stationCode: 'BSB', status: 'upcoming', scheduledArrival: iso(T('2037-12-06T10:00:00+05:30')) } ] } } }
+      : { status: 422, body: { success: false, error: { code: 'TRAIN_NOT_RUNNING', details: { runDays: ['fri'] } } } });
+    const env = make();
+    const { trip } = await add(env, { train: '12560', date: '2037-12-05', from: 'LKO', to: 'BSB' });
+    await runUntil(env, NOW + 10 * M);
+    const { trip: t } = await env.obj.tripDetail(trip.id);
+    ok(t.watch && t.date === '2037-12-04' && t.moved === '2037-12-05' && calls.length === 2, 'N watch moved to the start day', `${calls.length} ${t.date}`);
+  }
+  // O · identity by pnr. Q · the same ticket updates in place; a later boarding
+  // station is cut from the stored halts with no request. R · another pnr is another trip.
+  {
+    NOW = T('2037-11-30T10:00:00+05:30'); calls = []; remaining = 100;
+    const env = make();
+    const data = doneTrip('2037-11-28').body.data;
+    const { trip } = await env.obj.addTrip({ train: '12277', date: '2037-11-28', from: 'BBS', to: 'PURI', pnr: '1000000201', cls: 'CC' }, data);
+    ok(trip.pnr === '1000000201' && trip.fill === 'done' && trip.km === 500, 'O stored with its pnr', `${trip.km}`);
+    const again = await add(env, { train: '12277', date: '2037-11-28', from: 'BBS', to: 'PURI', pnr: '1000000201', cls: 'CC' });
+    ok(again.existed && again.changed === false && again.trip.id === trip.id, 'O same pnr, nothing new: not changed');
+    const typo = await add(env, { train: '12278', date: '2037-11-29', from: 'BBS', to: 'PURI', pnr: '1000000201' });
+    ok(typo.existed && typo.trip.id === trip.id, 'O same pnr is the same trip whatever the rest');
+    const moved = await add(env, { train: '12277', date: '2037-11-28', from: 'RJPB', to: 'PURI', pnr: '1000000201', coach: 'c4', berth: '23', status: 'cnf', cls: '' });
+    const { trip: t } = await env.obj.tripDetail(trip.id);
+    ok(moved.existed && moved.changed && moved.trip.id === trip.id && (await env.obj.listTrips()).trips.length === 1, 'Q updated in place, one trip');
+    ok(t.from === 'RJPB' && t.coach === 'C4' && t.berth === '23' && t.status === 'CNF' && t.cls === 'CC', 'Q seat fields, an empty value keeps the old', `${t.from} ${t.coach} ${t.berth} ${t.status} ${t.cls}`);
+    ok(t.path.join() === 'RJPB,CTC,PURI' && t.km === 362 && t.minutes === 305 && t.delay === 10 && t.fill === 'done' && calls.length === 0, 'Q re-cut from the stored halts, zero requests', `${t.path.join()} ${t.km} ${t.minutes} ${calls.length}`);
+    await runTo(env, NOW + H);
+    ok(calls.length === 0, 'Q nothing asked after', calls.length);
+    const other = await add(env, { train: '12277', date: '2037-11-28', from: 'RJPB', to: 'PURI', pnr: '1000000202' });
+    ok(!other.existed && other.trip.id !== trip.id && (await env.obj.listTrips()).trips.length === 2, 'R another pnr on the same train is a second trip');
+    const bare = await add(env, { train: '12277', date: '2037-11-28', from: 'CTC', to: 'PURI' });
+    ok(bare.existed && (await env.obj.listTrips()).trips.length === 2, 'R no pnr in the input: train, to and date find a stored trip');
+  }
+  // P · no pnr: the boarding station is not part of identity; an upcoming trip keeps its watch.
+  {
+    NOW = T('2037-11-30T10:00:00+05:30'); calls = []; remaining = 100;
+    const env = make();
+    const { trip } = await add(env, { train: '12301', date: '2037-12-05', from: 'NDLS', to: 'HWH' });
+    const again = await add(env, { train: '12301', date: '2037-12-05', from: 'GAYA', to: 'HWH', berth: 'rac 12' });
+    const { trip: t } = await env.obj.tripDetail(trip.id);
+    ok(again.existed && again.changed && (await env.obj.listTrips()).trips.length === 1, 'P another from is the same trip');
+    ok(t.from === 'GAYA' && t.berth === 'RAC 12' && t.watch && t.watch.firstAt === trip.watch.firstAt && calls.length === 0, 'P from taken, watch kept, no request', `${t.from} ${t.watch?.firstAt}`);
+    const to = await add(env, { train: '12301', date: '2037-12-05', from: 'NDLS', to: 'DHN' });
+    ok(!to.existed && (await env.obj.listTrips()).trips.length === 2, 'P another destination is another trip');
+  }
+  // S · an earlier boarding station, not in the stored halts: one fill, then the new halts.
+  {
+    NOW = T('2037-11-30T10:00:00+05:30'); calls = []; remaining = 100;
+    live = (train, date) => (date === '2037-11-28' ? doneTrip(date) : null);
+    const env = make();
+    const data = doneTrip('2037-11-28').body.data;
+    const { trip } = await env.obj.addTrip({ train: '12277', date: '2037-11-28', from: 'RJPB', to: 'PURI', cls: '', coach: '' }, data);
+    const again = await add(env, { train: '12277', date: '2037-11-28', from: 'BBS', to: 'PURI' });
+    ok(again.changed && again.trip.fill === 'queued', 'S not in the halts: one fill queued');
+    await runUntil(env, NOW + 10 * M);
+    const { trip: t } = await env.obj.tripDetail(trip.id);
+    ok(calls.length === 1 && t.fill === 'done' && t.path.join() === 'BBS,RJPB,CTC,PURI' && t.km === 500, 'S one request fills from the new station', `${calls.length} ${t.path?.join()}`);
+  }
+  // T · a boarding code not on the route fills nothing; the corrected station gets one more fill.
+  {
+    NOW = T('2037-11-30T10:00:00+05:30'); calls = []; remaining = 100;
+    live = (train, date) => (date === '2037-11-28' ? doneTrip(date) : null);
+    const env = make();
+    const { trip } = await add(env, { train: '12277', date: '2037-11-28', from: 'BBSX', to: 'PURI' });
+    await runUntil(env, NOW + 10 * M);
+    const { trip: none } = await env.obj.tripDetail(trip.id);
+    ok(calls.length === 1 && none.fill === 'none' && !none.halts, 'T wrong code: one request, nothing filled', `${calls.length} ${none.fill}`);
+    const fixed = await add(env, { train: '12277', date: '2037-11-28', from: 'RJPB', to: 'PURI' });
+    ok(fixed.existed && fixed.changed && fixed.trip.fill === 'queued', 'T corrected station: one fill queued', fixed.trip.fill);
+    await runUntil(env, NOW + H);
+    const { trip: t } = await env.obj.tripDetail(trip.id);
+    ok(calls.length === 2 && t.fill === 'done' && t.path?.join() === 'RJPB,CTC,PURI' && t.delay === 10, 'T one more request fills it', `${calls.length} ${t.path?.join()}`);
+  }
+  // U · a trip the timetable filled (no live data): a new earlier station asks the timetable, once.
+  {
+    NOW = T('2037-11-30T10:00:00+05:30'); calls = []; remaining = 100;
+    live = () => null;
+    const env = make();
+    const { trip } = await add(env, { train: '12310', date: '2037-11-20', from: 'CNB', to: 'RJPB' });
+    await runUntil(env, NOW + 10 * M);
+    const { trip: first } = await env.obj.tripDetail(trip.id);
+    ok(calls.length === 2 && first.source === 'schedule' && first.path.join() === 'CNB,RJPB', 'U live empty, then the timetable', `${calls.length} ${first.source}`);
+    await add(env, { train: '12310', date: '2037-11-20', from: 'NDLS', to: 'RJPB' });
+    await runUntil(env, NOW + H);
+    const { trip: t } = await env.obj.tripDetail(trip.id);
+    ok(calls.length === 3 && calls[2].startsWith('/v1/trains/12310?') && t.fill === 'done' && t.path.join() === 'NDLS,CNB,RJPB' && t.km === 2365, 'U one timetable request, not live', `${calls.length} ${calls[2]} ${t.fill}`);
+  }
+  // V · a watched trip, its stops cut from the cached answer: a station before them, and no
+  // snapshot yet, leaves the stops owed until the watch looks, not the old cut.
+  {
+    NOW = T('2037-11-30T10:00:00+05:30'); calls = []; remaining = 100;
+    const B = T('2037-12-05T16:00:00+05:30');
+    const data = { trainNumber: '12301', trainName: 'Howrah Rajdhani', status: 'not-started', delayMinutes: 0, route: [
+      { stationCode: 'NDLS', status: 'upcoming', scheduledDeparture: iso(B), distance: 0 },
+      { stationCode: 'GAYA', status: 'upcoming', scheduledArrival: iso(B + 4 * H), scheduledDeparture: iso(B + 4 * H + 5 * M), distance: 465 },
+      { stationCode: 'HWH', status: 'upcoming', scheduledArrival: iso(B + 16 * H), distance: 1384 } ] };
+    const env = make();
+    const { trip } = await env.obj.addTrip({ train: '12301', date: '2037-12-05', from: 'GAYA', to: 'HWH' }, data);
+    ok(trip.path?.join() === 'GAYA,HWH' && trip.watch, 'V watched, cut from the cached answer');
+    await add(env, { train: '12301', date: '2037-12-05', from: 'NDLS', to: 'HWH' });
+    const { trip: t } = await env.obj.tripDetail(trip.id);
+    ok(t.from === 'NDLS' && !t.halts && !t.path && t.km === null && t.watch && calls.length === 0, 'V old cut dropped, watch kept, no request', `${t.path} ${t.km}`);
+  }
+  // X · a live-filled trip 41 days back, an earlier station: the timetable adds the halt,
+  // the recorded live times and delay stay.
+  {
+    NOW = T('2037-11-30T10:00:00+05:30'); calls = []; remaining = 100;
+    const S = T('2037-10-20T22:20:00+05:30');
+    const data = { trainNumber: '12310', trainName: 'Rajdhani Express', status: 'completed', delayMinutes: 25, route: [
+      { stationCode: 'NDLS', status: 'departed', scheduledDeparture: iso(S), actualDeparture: iso(S), distance: 0, provenance: 'observed' },
+      { stationCode: 'CNB', status: 'departed', scheduledArrival: iso(S + 9.5 * H), actualArrival: iso(S + 9.5 * H + 10 * M), scheduledDeparture: iso(S + 9.5 * H + 5 * M), actualDeparture: iso(S + 9.5 * H + 15 * M), distance: 702.5, provenance: 'observed' },
+      { stationCode: 'RJPB', status: 'at-station', scheduledArrival: iso(S + 39 * H + 40 * M), actualArrival: iso(S + 39 * H + 65 * M), distance: 2365.4, provenance: 'observed' } ] };
+    const env = make();
+    const { trip } = await env.obj.addTrip({ train: '12310', date: '2037-10-20', from: 'CNB', to: 'RJPB' }, data);
+    ok(trip.source === 'live' && trip.delay === 25 && trip.fill === 'done', 'X stored live', `${trip.source} ${trip.delay}`);
+    await add(env, { train: '12310', date: '2037-10-20', from: 'NDLS', to: 'RJPB' });
+    await runUntil(env, NOW + H);
+    const { trip: t } = await env.obj.tripDetail(trip.id);
+    const end = t.halts?.[t.halts.length - 1];
+    ok(calls.length === 1 && t.path?.join() === 'NDLS,CNB,RJPB' && t.km === 2365, 'X one timetable request adds NDLS', `${calls.length} ${t.path?.join()} ${t.km}`);
+    ok(t.source === 'live' && t.delay === 25 && end?.arrived && end.aa === iso(S + 39 * H + 65 * M) && t.halts[1].ad === iso(S + 9.5 * H + 15 * M), 'X live times and delay kept', `${t.source} ${t.delay}`);
+  }
+  // Y · a waiting place, then the chart's seat with no status: the place goes, status owed.
+  // A seat that brings its own status, or no seat, leaves the rule as it was.
+  {
+    NOW = T('2037-11-30T10:00:00+05:30'); calls = []; remaining = 100;
+    const env = make();
+    const { trip } = await add(env, { train: '12560', date: '2037-12-09', from: 'RJPB', to: 'NDLS', pnr: '1000000401', cls: '2A', status: 'RLWL 1' });
+    const coachOnly = await add(env, { train: '12560', date: '2037-12-09', from: 'RJPB', to: 'NDLS', pnr: '1000000401', coach: 'A2' });
+    ok(coachOnly.trip.status === 'RLWL 1', 'Y a coach alone keeps the place', coachOnly.trip.status);
+    const seat = await add(env, { train: '12560', date: '2037-12-09', from: 'RJPB', to: 'NDLS', pnr: '1000000401', coach: 'A2', berth: '35', status: '' });
+    ok(seat.changed && seat.trip.status === null && seat.trip.coach === 'A2' && seat.trip.berth === '35', 'Y seat clears the waiting place', `${seat.trip.status}`);
+    const { trip: rac } = await add(env, { train: '15910', date: '2038-09-14', from: 'RJPB', to: 'SDAH', pnr: '1000000402', status: 'RAC 5' });
+    const both = await add(env, { train: '15910', date: '2038-09-14', from: 'RJPB', to: 'SDAH', pnr: '1000000402', coach: 'B1', berth: '1', status: 'RAC 5' });
+    ok(both.trip.status === 'RAC 5' && both.trip.id === rac.id, 'Y a seat with its own status keeps it');
+    const { trip: cnf } = await add(env, { train: '12277', date: '2037-12-12', from: 'RJPB', to: 'PURI', pnr: '1000000403', status: 'CNF' });
+    const chart = await add(env, { train: '12277', date: '2037-12-12', from: 'RJPB', to: 'PURI', pnr: '1000000403', coach: 'C4', berth: '26' });
+    ok(chart.trip.status === 'CNF' && chart.trip.id === cnf.id, 'Y CNF stays with the seat');
+  }
+  // W · a pnr match never takes a from equal to the stored to.
+  {
+    NOW = T('2037-11-30T10:00:00+05:30'); calls = []; remaining = 100;
+    const env = make();
+    const { trip } = await add(env, { train: '12560', date: '2038-02-23', from: 'LKO', to: 'BSB', pnr: '1000000301' });
+    const back = await add(env, { train: '12559', date: '2038-02-27', from: 'BSB', to: 'LKO', pnr: '1000000301' });
+    const { trip: t } = await env.obj.tripDetail(trip.id);
+    ok(back.existed && back.changed === false && t.from === 'LKO' && t.to === 'BSB', 'W from stays, never equal to to', `${t.from} ${t.to}`);
+  }
+  // FB · the date move (D-12), in the watch and in a fill.
+  {
+    NOW = T('2037-12-04T09:00:00+05:30'); calls = []; remaining = 100;
+    live = (train, date) => (date === '2037-12-04'
+      ? { status: 200, body: { success: true, data: { trainNumber: '12560', status: 'not-started', delayMinutes: 0, route: [
+          { stationCode: 'ANVT', status: 'upcoming', scheduledDeparture: iso(T('2037-12-04T20:00:00+05:30')) },
+          { stationCode: 'LKO', status: 'upcoming', scheduledArrival: iso(T('2037-12-05T20:00:00+05:30')), scheduledDeparture: iso(T('2037-12-05T20:10:00+05:30')) },
+          { stationCode: 'BSB', status: 'upcoming', scheduledArrival: iso(T('2037-12-06T10:00:00+05:30')) } ] } } }
+      : { status: 422, body: { success: false, error: { code: 'TRAIN_NOT_RUNNING', details: { runDays: ['fri'] } } } });
+    const env = make();
+    const { trip } = await add(env, { train: '12560', date: '2037-12-05', from: 'LKO', to: 'BSB' });
+    NOW = T('2037-12-04T10:00:00+05:30');
+    await runUntil(env, NOW + 10 * M);
+    const { trip: t } = await env.obj.tripDetail(trip.id);
+    ok(t.date === '2037-12-04' && calls.length === 2, 'FB moved, same two requests', `${t.date} ${calls.length}`);
+
+    NOW = T('2037-11-30T10:00:00+05:30'); calls = []; remaining = 100;
+    live = (train, date) => (date === '2037-11-17' ? doneTrip(date) : { status: 422, body: { success: false, error: { code: 'TRAIN_NOT_RUNNING', details: { runDays: ['tue'] } } } });
+    const env2 = make();
+    const { trip: p } = await add(env2, { train: '12277', date: '2037-11-18', from: 'RJPB', to: 'PURI' });
+    await runUntil(env2, NOW + 10 * M);
+    const { trip: p2 } = await env2.obj.tripDetail(p.id);
+    ok(p2.date === '2037-11-17' && calls.length === 2 && p2.fill === 'done', 'FB fill moved, same two requests', `${p2.date} ${calls.length}`);
+  }
+} catch (err) {
+  out.push(`FAIL ${err.stack || err}`);
+}
+const bad = out.some((l) => /^BAD|FAIL/.test(l));
+document.body.textContent = (bad ? 'FAIL · ' : 'PASS · ') + out.join(' · ');
+</script>

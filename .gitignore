@@ -1,0 +1,7 @@
+node_modules/
+.wrangler/
+.dev.vars
+test/private/
+__pycache__/
+*.pyc
+.DS_Store

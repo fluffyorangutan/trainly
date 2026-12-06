@@ -1,0 +1,42 @@
+<!doctype html>
+<!-- Checks src/push.js against the RFC 8291 section 5 example, in a browser (no Node needed).
+     python3 -m http.server 8790   (from the repo root), then open
+     http://127.0.0.1:8790/test/push-vector.html  · the page body says PASS or FAIL. -->
+<meta charset="utf-8">
+<body>running</body>
+<script type="module">
+import { encryptPayload, fromB64url, b64url, newVapidKeys, vapidHeader } from '../src/push.js';
+
+const out = [];
+try {
+  const senderPublic = 'BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8';
+  const pub = fromB64url(senderPublic);
+  const expected = 'DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN';
+  const body = await encryptPayload(
+    {
+      endpoint: 'https://push.example.net/push/x',
+      keys: { auth: 'BTBZMqHH6r4Tts7J_aSIgg', p256dh: 'BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4' },
+    },
+    'When I grow up, I want to be a watermelon',
+    {
+      senderPrivateJwk: { kty: 'EC', crv: 'P-256', d: 'yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw', x: b64url(pub.slice(1, 33)), y: b64url(pub.slice(33, 65)) },
+      senderPublic,
+      salt: b64url(fromB64url(expected).slice(0, 16)),
+    },
+  );
+  out.push(b64url(body) === expected ? 'vector ok' : `vector FAIL ${b64url(body)}`);
+
+  // VAPID: a fresh key pair signs a token that its own public key verifies.
+  const keys = await newVapidKeys();
+  const header = await vapidHeader('https://web.push.apple.com/abc', keys, 'https://trainly.example.com');
+  const [, token, k] = header.match(/^vapid t=([^,]+), k=(.+)$/);
+  const [h, c, s] = token.split('.');
+  const claims = JSON.parse(new TextDecoder().decode(fromB64url(c)));
+  const verifyKey = await crypto.subtle.importKey('raw', fromB64url(k), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+  const ok = await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, verifyKey, fromB64url(s), new TextEncoder().encode(`${h}.${c}`));
+  out.push(ok && claims.aud === 'https://web.push.apple.com' && fromB64url(k).length === 65 ? 'vapid ok' : 'vapid FAIL');
+} catch (err) {
+  out.push(`FAIL ${err}`);
+}
+document.body.textContent = (out.every((l) => l.endsWith('ok')) ? 'PASS · ' : 'FAIL · ') + out.join(' · ');
+</script>

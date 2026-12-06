@@ -1,0 +1,17 @@
+<!doctype html>
+<!-- The SMS parser cases (test/sms-cases.js) against the real public/sms.js, no Node.
+     python3 -m http.server 8790 from the repo root, then open
+     http://127.0.0.1:8790/test/sms.html · the body says PASS or FAIL. -->
+<meta charset="utf-8">
+<body>running</body>
+<script src="../public/sms.js"></script>
+<script src="./sms-cases.js"></script>
+<script>
+const sorted = (o) => JSON.stringify(Object.keys(o).sort().reduce((a, k) => ((a[k] = o[k]), a), {}));
+const out = [];
+for (const [name, text, expected, today] of SMS_CASES) {
+  const got = parseSms(text, today);
+  if (sorted(got) !== sorted(expected)) out.push(`FAIL ${name}: got ${sorted(got)}`);
+}
+document.body.textContent = out.length ? `FAIL · ${out.join(' · ')}` : `PASS · ${SMS_CASES.length} layouts`;
+</script>

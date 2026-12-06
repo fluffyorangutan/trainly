@@ -1,0 +1,83 @@
+<!doctype html>
+<!-- Replays a made-up trip through src/watch.js: which pings go out and how many
+     RailRadar requests it costs. python3 -m http.server 8790 from the repo root,
+     then open http://127.0.0.1:8790/test/watch-logic.html · the body says PASS or FAIL. -->
+<meta charset="utf-8">
+<script type="importmap">{ "imports": { "cloudflare:workers": "./stub-workers.js" } }</script>
+<body>running</body>
+<script type="module">
+import { diffTrip, nextCheck } from '../src/watch.js';
+
+const H = 3600e3, M = 60e3;
+const T = (s) => Date.parse(s);
+const BOARD = T('2037-12-01T16:00:00+05:30');
+const DEST = T('2037-12-02T08:30:00+05:30');
+
+// The made-up train, as RailRadar would answer at time `now`.
+function answer(now, { stuck = false, lateOut = 0 } = {}) {
+  const delay = now < BOARD - 3 * H ? 0 : now < BOARD ? 20 : 45;
+  const boardOut = BOARD + 20 * M + lateOut;
+  const departed = now > boardOut;
+  const arriveAt = DEST + delay * M;
+  const arrived = !stuck && now > arriveAt;
+  const near = departed && now > arriveAt - 50 * M;
+  return {
+    status: arrived ? 'completed' : departed ? 'running' : 'not-started',
+    delayMinutes: delay,
+    nextHalt: departed ? { stationCode: near ? 'HWH' : 'DHN' } : null,
+    route: [
+      { stationCode: 'NDLS', status: departed ? 'departed' : 'upcoming', scheduledDeparture: new Date(BOARD).toISOString(),
+        actualDeparture: departed ? new Date(boardOut).toISOString() : null, platform: now > BOARD - 40 * M ? '3' : null },
+      { stationCode: 'DHN', status: near ? 'departed' : 'upcoming' },
+      { stationCode: 'HWH', status: arrived ? 'at-station' : 'upcoming', scheduledArrival: new Date(DEST).toISOString(),
+        actualArrival: arrived ? new Date(arriveAt).toISOString() : null, platform: near ? '5' : null },
+    ],
+  };
+}
+
+// Same caps as the alarm in src/watch.js: 15 requests, 3 looks after the last checkpoint.
+function run(opts) {
+  let now = BOARD - 3 * 24 * H;
+  const watch = { train: '12301', from: 'NDLS', to: 'HWH', last: {}, done: [], retries: 0 };
+  const log = [];
+  let calls = 0;
+  while (calls < 15) {
+    calls++;
+    const data = answer(now, opts);
+    const { lines, done, last } = diffTrip(watch, data);
+    watch.last = last;
+    if (lines.length) log.push(`${new Date(now).toISOString().slice(5, 16)} ${lines.join(' · ')}`);
+    if (done) break;
+    const next = nextCheck(data, watch, now);
+    watch.done = next.done;
+    if (next.spent && ++watch.retries > 3) break;
+    if (!(next.at > now)) throw new Error('next check not in the future');
+    now = next.at;
+  }
+  return { calls, text: log.join(' | ') };
+}
+
+const out = [];
+try {
+  // A late departure: 40 min after the expected time. The departed ping must still come before the destination.
+  const late = run({ lateOut: 40 * M });
+  const lateDeparted = /departed NDLS/.test(late.text.split('next HWH')[0]);
+  out.push(lateDeparted ? 'late departure ok' : 'late departure MISSING');
+  // A train that never shows arrived: the watch must stop by itself.
+  const stuck = run({ stuck: true });
+  out.push(stuck.calls <= 12 ? `stuck stops ok (${stuck.calls})` : `stuck OVER ${stuck.calls}`);
+
+  // Watch set 3 days ahead.
+  const { calls, text } = run({});
+  out.push(`calls ${calls}`);
+  for (const want of ['watching', 'pf 3 · NDLS', 'departed NDLS', 'next HWH', 'arrived HWH']) {
+    out.push(text.includes(want) ? `${want} ok` : `${want} MISSING`);
+  }
+  out.push(calls <= 10 ? 'budget ok' : 'budget OVER');
+  out.push('log: ' + text);
+} catch (err) {
+  out.push(`FAIL ${err}`);
+}
+const bad = out.some((l) => /MISSING|OVER|FAIL/.test(l));
+document.body.textContent = (bad ? 'FAIL · ' : 'PASS · ') + out.join(' · ');
+</script>

@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<title>trainly</title>
+<meta name="theme-color" content="#fdfcf8">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="trainly">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<!-- use-credentials: Cloudflare Access only lets the manifest through with the sign-in cookie. -->
+<link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<main>
+  <header class="bar">
+    <h1>trainly</h1>
+    <span id="lock-mark" class="mark" hidden>locked</span>
+  </header>
+
+  <nav id="tabs" class="tabs" aria-label="trainly" hidden>
+    <a href="#" data-view="trips">trips</a>
+    <a href="#check" data-view="check">check</a>
+    <a href="#passport" data-view="passport">passport</a>
+  </nav>
+
+  <p id="loading" class="dim">…</p>
+
+  <div id="locked" hidden>
+    <p id="lock-word" class="message" role="alert">locked</p>
+    <button type="button" id="sign-in" class="main">sign in</button>
+  </div>
+
+  <div id="check-view" hidden>
+    <form id="check" autocomplete="off">
+      <div class="grid">
+        <div class="field">
+          <label for="train">train</label>
+          <input id="train" class="big" inputmode="numeric" maxlength="20" required>
+        </div>
+        <div class="field">
+          <label for="date">start date</label>
+          <input id="date" type="date" required>
+        </div>
+      </div>
+      <input type="hidden" id="from">
+      <input type="hidden" id="to">
+      <input type="hidden" id="pnr">
+      <input type="hidden" id="cls">
+      <input type="hidden" id="coach">
+      <input type="hidden" id="berth">
+    </form>
+
+    <section id="check-trips" class="group" hidden>
+      <h2>trips</h2>
+      <div id="trip-chips" class="chips"></div>
+    </section>
+
+    <div id="message" class="message" role="alert"></div>
+  </div>
+
+  <section id="result" hidden aria-live="polite"></section>
+
+  <section id="passport" class="view" hidden></section>
+
+  <section id="trips" class="view" hidden>
+    <div id="trip-lists"></div>
+
+    <section id="ticket" class="ticket" aria-label="ticket" tabindex="-1" hidden>
+      <div class="under">
+        <span id="ticket-when" class="mono when"></span>
+        <button type="button" id="edit-button" class="act">edit</button>
+      </div>
+      <h2 class="no"><span id="ticket-train"></span><span id="ticket-upcoming" class="mark">upcoming</span></h2>
+      <span id="ticket-stops" class="mono stops-line"></span>
+      <dl id="ticket-facts" class="rows"></dl>
+    </section>
+
+    <form id="ticket-form" class="ticket-form" aria-label="ticket" autocomplete="off" tabindex="-1" hidden>
+      <div class="under">
+        <span id="no-ticket" class="mark">no ticket</span>
+      </div>
+      <div class="grid">
+        <div class="field">
+          <label for="t-train">train</label>
+          <input id="t-train" inputmode="numeric" maxlength="20">
+        </div>
+        <div class="field">
+          <label for="t-date">date</label>
+          <input id="t-date" type="date">
+        </div>
+        <div class="field">
+          <label for="t-from">from</label>
+          <input id="t-from" class="caps" maxlength="6" autocapitalize="characters">
+        </div>
+        <div class="field">
+          <label for="t-to">to</label>
+          <input id="t-to" class="caps" maxlength="6" autocapitalize="characters">
+        </div>
+        <div class="field">
+          <label for="t-cls">class</label>
+          <input id="t-cls" class="caps" maxlength="4" autocapitalize="characters">
+        </div>
+        <div class="field">
+          <label for="t-pnr">pnr</label>
+          <input id="t-pnr" inputmode="numeric" maxlength="10">
+        </div>
+        <div class="field">
+          <label for="t-coach">coach</label>
+          <input id="t-coach" class="caps" maxlength="16" autocapitalize="characters">
+        </div>
+        <div class="field">
+          <label for="t-berth">berth</label>
+          <input id="t-berth" maxlength="60">
+        </div>
+      </div>
+    </form>
+  </section>
+
+  <section id="trip" class="view" hidden></section>
+
+  <div id="dock" class="dock" hidden>
+    <p id="put-mark" class="dock-mark" role="status"></p>
+    <div id="dock-trips" class="dock-row">
+      <button type="button" id="type-button" class="dock-side">type</button>
+      <button type="button" id="photo-button" class="dock-side">photo</button>
+      <input type="file" id="photo-input" accept="image/*" hidden>
+      <button type="button" id="paste-button" class="dock-main">paste ticket</button>
+    </div>
+    <div id="dock-ticket" class="dock-row" hidden>
+      <button type="button" id="cancel-button" class="dock-side">cancel</button>
+      <button type="submit" form="ticket-form" id="add-button" class="dock-main">add</button>
+    </div>
+    <div id="dock-check" class="dock-row" hidden>
+      <button type="submit" form="check" id="check-button" class="dock-main">check</button>
+    </div>
+  </div>
+
+  <footer class="foot">
+    <p id="quota" class="quota" hidden></p>
+    <div class="line">
+      <span>trainly · railradar</span>
+      <a href="/credits.html">credits</a>
+    </div>
+    <p class="release" data-release></p>
+  </footer>
+</main>
+<!-- the cover (some chords v0.1.2): up only while a photo is read. a direct child of body;
+     app.js sets inert on every sibling while it is up. -->
+<div id="cover" class="wf wf-cover" hidden>
+  <div class="wf-cover-head" role="status">
+    <p id="cover-word" class="wf-cover-word">reading</p>
+    <span id="cover-num" class="wf-cover-num" hidden></span>
+  </div>
+  <div id="cover-lines" class="wf-cover-lines" aria-hidden="true">
+    <div class="wf-line"></div>
+    <div class="wf-line"></div>
+    <div class="wf-line"></div>
+    <div class="wf-line"></div>
+    <div class="wf-line"></div>
+    <div class="wf-line"></div>
+    <div class="wf-line"></div>
+    <div class="wf-line"></div>
+    <div class="wf-line"></div>
+    <div class="wf-line"></div>
+    <div class="wf-line"></div>
+    <div class="wf-line"></div>
+    <div class="wf-line"></div>
+    <div class="wf-line"></div>
+  </div>
+  <button type="button" id="cover-out" class="wf-cover-out" aria-describedby="cover-word">cancel</button>
+</div>
+<script src="/version.js"></script>
+<script src="/sms.js"></script>
+<script src="/ocr.js"></script>
+<script src="/app.js"></script>
+<script src="/passport.js"></script>
+</body>
+</html>

@@ -1,0 +1,25 @@
+{
+  "name": "train-tracker",
+  "main": "src/worker.js",
+  // VERSION (repo root) is bundled as text: the Worker answers /api/version with it.
+  "rules": [{ "type": "Text", "globs": ["**/VERSION"], "fallthrough": true }],
+  "compatibility_date": "2025-10-01",
+  // Only the custom domain, which Cloudflare Access guards. The workers.dev
+  // address and preview URLs are off so nothing reaches the Worker around Access.
+  // trainly.example.com is a placeholder: put your own hostname here.
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "trainly.example.com", "custom_domain": true }],
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*"]
+  },
+  // The trip watch (src/watch.js): push subscriptions, the push key pair and
+  // one watched trip. SQLite-backed, so it runs on the Workers Free plan.
+  "durable_objects": {
+    "bindings": [{ "name": "TRAINLY", "class_name": "Trainly" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Trainly"] }],
+  "observability": { "enabled": false }
+}
