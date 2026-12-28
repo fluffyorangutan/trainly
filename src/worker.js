@@ -2,6 +2,8 @@
 // Static files in ./public are served by the assets binding; only /api/* runs here.
 
 import { fetchUpstream } from './railradar.js';
+import { AIRPORT, FURTHEST_DATE_DAYS, searchFlights } from './flights.js';
+import { PREFS } from './flight-prefs.js';
 import { Trainly, validSubscription } from './watch.js';
 import { PNR, STATION, authFor, cleanSeat, validDate } from './trips.js';
 // The release stamp, one line (a Text module, see rules in wrangler.jsonc).
@@ -13,6 +15,8 @@ export { Trainly };
 const IN_FLIGHT_WAIT_MS = 14000;
 // RailRadar refuses dates more than 30 days back, and bills the refusal.
 const OLDEST_DATE_DAYS = 31;
+// A flight search is slower than a train lookup; a second tap waits this long for the first.
+const FLIGHTS_WAIT_MS = 27000;
 const encoder = new TextEncoder();
 
 // Second cache layer: lives as long as this isolate does. Backs up the edge
@@ -30,6 +34,7 @@ export default {
       }
       if (url.pathname === '/api/session') return await handleSession(request, env);
       if (url.pathname === '/api/live') return await handleLive(request, env, ctx, url);
+      if (url.pathname === '/api/flights') return await handleFlights(request, env, ctx, url);
       if (url.pathname.startsWith('/api/trips') || url.pathname.startsWith('/api/push/')) return await handleTrips(request, env, ctx, url);
       if (url.pathname.startsWith('/api/')) {
         return json({ error: { code: 'NOT_FOUND', message: 'Not found.' } }, 404);
@@ -219,6 +224,64 @@ async function handleLive(request, env, ctx, url) {
       await writeCache(cacheKey, entry);
       // The trips keep the latest month count, so old-trip fills know when to wait (D-15).
       if (entry.quota) ctx.waitUntil(watcher(env).noteQuota(entry.quota).catch(() => {}));
+      return entry;
+    } finally {
+      inFlight.delete(cacheKey);
+    }
+  })();
+  ctx.waitUntil(lookup.catch(() => {}));
+  return respond(await lookup, false);
+}
+
+// ---------- flight search (D-35) ----------
+
+// GET /api/flights?from=BLR&to=BOM&date=2027-01-02 · one way, one adult.
+// One SerpApi search per route and date, reused for 15 minutes.
+async function handleFlights(request, env, ctx, url) {
+  if (request.method !== 'GET') {
+    return json({ error: { code: 'METHOD', message: 'Use GET.' } }, 405);
+  }
+  const missing = missingConfig(env);
+  if (missing) return notConfigured(missing);
+  if (!(await isAuthed(request, env))) {
+    return json({ error: { code: 'ACCESS_REQUIRED', message: 'Sign in through Cloudflare Access.' } }, 401);
+  }
+  // Flights have their own key, so trains keep working without it.
+  if (!String(env.SERPAPI_KEY || '').trim()) return notConfigured('SERPAPI_KEY');
+
+  const from = (url.searchParams.get('from') || '').trim().toUpperCase();
+  const to = (url.searchParams.get('to') || '').trim().toUpperCase();
+  const date = (url.searchParams.get('date') || '').trim();
+  // Checked here so a typo never costs a search.
+  if (!AIRPORT.test(from) || !AIRPORT.test(to) || from === to) {
+    return json({ error: { code: 'BAD_AIRPORT', message: 'Enter two different three-letter airport codes.' } }, 400);
+  }
+  if (!validDate(date)) {
+    return json({ error: { code: 'BAD_DATE', message: 'Enter the flight date.' } }, 400);
+  }
+  const todayIST = new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10);
+  const daysAhead = (Date.parse(`${date}T00:00:00Z`) - Date.parse(`${todayIST}T00:00:00Z`)) / 86400000;
+  // One day of slack behind, for airports west of India.
+  if (daysAhead < -1 || daysAhead > FURTHEST_DATE_DAYS) {
+    return json({ error: { code: 'BAD_DATE', message: 'That date is in the past or too far ahead.' } }, 400);
+  }
+
+  const cacheKey = `${url.origin}/api/__cache/flights/${from}/${to}/${date}`;
+  let cached = await readCache(cacheKey);
+  if (cached) return respond(cached, true);
+  const started = inFlight.get(cacheKey);
+  if (started && Date.now() - started < FLIGHTS_WAIT_MS) {
+    while (inFlight.has(cacheKey) && Date.now() - started < FLIGHTS_WAIT_MS) {
+      await scheduler.wait(250);
+    }
+    cached = await readCache(cacheKey);
+    if (cached) return respond(cached, true);
+  }
+  inFlight.set(cacheKey, Date.now());
+  const lookup = (async () => {
+    try {
+      const entry = await searchFlights(env, PREFS, from, to, date);
+      await writeCache(cacheKey, entry);
       return entry;
     } finally {
       inFlight.delete(cacheKey);

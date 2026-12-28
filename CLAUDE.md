@@ -25,7 +25,7 @@
 - Test tickets carry sample data only (Spider-Man names, PNRs from 1000000000).
 
 ## stack
-One Cloudflare Worker (`src/worker.js`) + static page (`public/`). Proxies the RailRadar API. One Durable Object (`src/watch.js`) holds push and every passport trip, each upcoming trip with its own watch (D-08, D-14 to D-21). Pure trip logic in `src/trips.js`; the passport page in `public/passport.js`.
+One Cloudflare Worker (`src/worker.js`) + static page (`public/`). Proxies the RailRadar API. One Durable Object (`src/watch.js`) holds push and every passport trip, each upcoming trip with its own watch (D-08, D-14 to D-21). Pure trip logic in `src/trips.js`; the passport page in `public/passport.js`. Flight search (D-35): `src/flights.js` proxies SerpApi Google Flights at `/api/flights`; Nevil's airline order lives in `src/flight-prefs.js`. No flights screen yet.
 
 ## commands
 Needs Node 22.12+. `npm install` · `npm test` · `npx wrangler deploy`. Details in README.md.

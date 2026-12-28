@@ -162,3 +162,16 @@ This is the public cut of the record (7 dec 2026). Live addresses, private links
 ## D-34 · the public cut (7 dec 2026)
 **Decision:** a clean copy becomes a new public repo with one first commit. The live hostname becomes `trainly.example.com`. Test tickets carry sample names (Spider-Man set), sample PNRs, sample fares and made-up trips. The Claude Design exports, the screenshots with real trips, STATE.md and the food reader are out. Code is MIT, words and screens CC-BY-4.0.
 **Release stamp:** `VERSION` at the repo root is the one source. wrangler bundles it as text, the Worker answers `/api/version`, `public/version.js` writes it as the last footer line. The stamp `v1.1 · 7 dec 2026` is proposed; owed · Nevil's word on the first number.
+
+## D-35 · trainly gains flights; the search comes first, with no screen yet (28 dec 2026)
+**Decision:** flights live inside trainly. The Worker answers `GET /api/flights?from=&to=&date=` (one way, one adult, prices in ₹). It spends one SerpApi Google Flights search per route and date and reuses the answer for 15 minutes. Each option carries price, flight number, aircraft type, legroom, Google's `often late` mark, stops and CO2. The list comes back in Nevil's order: Air India · then Air India Express and Akasa · then every other airline · then IndiGo. Inside a step: fewer stops, then price. An option with mixed airlines takes the step of its worst leg. The order and the home airport live in one file, `src/flight-prefs.js`. No screen is built in this step.
+**Why:** Nevil, 28 dec 2026: he finds flights on Cleartrip and sends a screenshot to the person who books, and wants the plane and route facts too. He picked his own search page over a flight number lookup, picked "inside" trainly, and said "can use paid for now". Amadeus Self-Service closed on 17 jul 2026; Skyscanner and Kiwi take partners only; Google has no flights API. The open source readers of Google Flights found (fast-flights) are Python, so they do not run in the Worker.
+**Owed, each shown as null in the answer, never guessed:**
+- the rupee gap that lifts IndiGo (`gap`) · Nevil's number. Until then IndiGo is always last.
+- the traffic mark for a landing in Bangalore (`trafficHours`) · Nevil asked for an automatic check. TomTom lists India and 20K free routing calls a month, but needs a new account and a key, and whether it predicts a future hour is not checked.
+- terminals · SerpApi gives none. A second source is not picked.
+- where "every other airline" sits · placed above IndiGo by Claude, not said by Nevil.
+- prices in ₹ and IndiGo and Air India Express coverage · not seen from a real key yet.
+- preferred seats per aircraft · Nevil: "later".
+- SerpApi terms of use · not read. SerpApi reads Google Flights without an official Google API; it can break.
+**How to apply:** `SERPAPI_KEY` goes into Cloudflare by hand as type Secret (D-02). Without it only `/api/flights` answers `NOT_CONFIGURED`; trains keep working. `npm test` must pass: `test/flights.test.mjs` checks the order, `test/smoke.mjs` checks that one route and date costs one search and that the key never leaves the Worker. Test flights are made up (flight numbers 9xxx, a 2037 date). Nevil's Flighty export holds real trips and PNRs; it stays out of this repo. The screen and the card to send are the next step and need Nevil's design word first.

@@ -95,6 +95,13 @@ all three: a deploy replaces plain-text variables that are not in
 Until all three are set, `/api/*` refuses every request and the page shows
 `unset` and the missing name.
 
+Flights (D-35) need a fourth secret, `SERPAPI_KEY`, the key from a SerpApi
+account. Without it only `/api/flights` refuses; trains keep working.
+
+```sh
+npx wrangler secret put SERPAPI_KEY
+```
+
 ## How the quota is protected
 
 - The page calls the API only when you tap **Check** or **Refresh**. The
@@ -190,6 +197,8 @@ RAILRADAR_API_KEY=test-key-do-not-leak
 RAILRADAR_BASE=http://127.0.0.1:8799
 ACCESS_TEAM_DOMAIN=http://127.0.0.1:8799
 ACCESS_AUD=test-aud
+SERPAPI_KEY=test-flight-key-do-not-leak
+SERPAPI_BASE=http://127.0.0.1:8799
 VARS
 
 node test/mock-upstream.mjs &     # fake RailRadar on port 8799

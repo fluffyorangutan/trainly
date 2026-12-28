@@ -113,4 +113,34 @@ for (const path of ['/', '/app.js', '/sms.js', '/style.css', '/credits.html']) {
   assert.ok(!(await (await fetch(APP + path)).text()).includes(KEY), path);
 }
 
+// ---------- flights (D-35) ----------
+const FLIGHT_KEY = 'test-flight-key-do-not-leak';
+const flightHits = async () => Number(await (await fetch(`${MOCK}/__flight-hits`)).text());
+const FLY = new Date(Date.now() + (5 + Math.floor(Math.random() * 300)) * 86400000).toISOString().slice(0, 10);
+const flights = async (from, to, date = FLY, headers = auth) => {
+  const res = await fetch(`${APP}/api/flights?from=${from}&to=${to}&date=${date}`, { headers });
+  const text = await res.text();
+  assert.ok(!text.includes(FLIGHT_KEY) && !text.includes(KEY), 'API key leaked in a flights response');
+  return { res, body: JSON.parse(text) };
+};
+let flew = await flightHits();
+before = await hits();
+assert.equal((await flights('BOM', 'BLR', FLY, {})).res.status, 401);
+assert.equal((await flights('BOM', 'BOM')).body.error.code, 'BAD_AIRPORT');
+assert.equal((await flights('BO', 'BLR')).body.error.code, 'BAD_AIRPORT');
+assert.equal((await flights('BOM', 'BLR', '2020-01-01')).body.error.code, 'BAD_DATE');
+assert.equal((await flights('BOM', 'BLR', '2099-01-01')).body.error.code, 'BAD_DATE');
+assert.equal(await flightHits(), flew, 'bad input must not cost a search');
+const found = await flights('BOM', 'BLR');
+assert.equal(found.res.status, 200);
+assert.equal(found.body.data.options[0].legs[0].flight, 'AI 9001');
+assert.equal(found.body.data.options[0].legs[0].aircraft, 'Airbus A320neo');
+assert.equal(found.body.data.options[0].traffic, 'owed');
+assert.equal(found.body.data.options.at(-1).airlineCode, 'AI', 'the mixed AI + 6E option is last');
+assert.equal((await flights('bom', 'blr')).body.cached, true);
+assert.equal(await flightHits(), flew + 1, 'two searches for one route and date must cost one');
+assert.equal((await flights('BOM', 'XXX')).body.error.code, 'NO_FLIGHTS');
+assert.equal((await flights('BOM', 'LIM')).body.error.code, 'QUOTA_EXHAUSTED');
+assert.equal(await hits(), before, 'a flight search must not touch RailRadar');
+
 console.log('all checks passed');

@@ -26,6 +26,7 @@
 |---|---|---|---|---|
 | app icons | drawn by Claude Code from the my stops mark (28 nov 2026) | MIT, as this repo | · | `public/apple-touch-icon.png` · `public/icon-192.png` · `public/icon-512.png` |
 | live train data and timetables | RailRadar API | RailRadar terms of service, last updated 16 nov 2026, read 30 nov 2026 | https://railradar.in · https://railradar.in/terms | fetched at run time, not in this repo |
+| flight search results: price, aircraft type, legroom, delay mark (D-35) | SerpApi Google Flights API · the data is Google Flights' | owed · SerpApi terms of use, not read | https://serpapi.com/google-flights-api | fetched at run time, not in this repo |
 | station positions | © OpenStreetMap contributors | ODbL 1.0 · owed · `LICENSES/ODbL-1.0.txt` text | https://www.openstreetmap.org/copyright | `public/stations.json` (read 29 nov 2026) |
 | station positions, gaps only | datameet/railways (2016 data) | CC0 1.0 · `LICENSES/CC0-1.0.txt` | https://github.com/datameet/railways | `public/stations.json` |
 
@@ -57,6 +58,7 @@
 | the screenshot reader: `public/ocr.js` · `parseScreen` in `public/sms.js` · the image tests | Claude Code | 30 nov 2026 |
 | the cover on the photo read | Claude Code | 30 nov 2026 |
 | the public cut: placeholders, sample data, `VERSION` and `/api/version`, these credits · the made-up test trips · `test/auth.html` | Claude Code | 7 dec 2026 |
+| the flight search: `src/flights.js` · `src/flight-prefs.js` · `/api/flights` in `src/worker.js` · `test/flights.test.mjs` · `test/flights-sample.mjs` | Claude Code | 28 dec 2026 |
 
 ## on screen
 

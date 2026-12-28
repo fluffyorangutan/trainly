@@ -2,6 +2,7 @@
 // the test can prove the Worker's cache spares the real quota.
 import http from 'node:http';
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
+import { SAMPLE } from './flights-sample.mjs';
 
 // Also stands in for the Cloudflare Access team domain: it serves the public
 // signing key at /cdn-cgi/access/certs, and hands the private key to the test
@@ -11,6 +12,7 @@ const access = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const accessJwk = { ...access.publicKey.export({ format: 'jwk' }), kid: randomUUID(), alg: 'RS256', use: 'sig' };
 
 let hits = 0;
+let flightHits = 0;
 let remaining = 100;
 const iso = (offsetMin) => {
   const d = new Date(Date.now() + offsetMin * 60000 + 330 * 60000);
@@ -24,6 +26,18 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/cdn-cgi/access/certs') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify({ keys: [accessJwk] }));
+  }
+  // Stand-in for serpapi.com (SERPAPI_BASE in .dev.vars). Counted on its own.
+  if (url.pathname === '/__flight-hits') return res.end(String(flightHits));
+  if (url.pathname === '/search.json') {
+    flightHits++;
+    const q = url.searchParams;
+    const answer = (status, body) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
+    if (q.get('api_key') !== 'test-flight-key-do-not-leak') return answer(401, { error: 'Invalid API key.' });
+    if (q.get('engine') !== 'google_flights' || q.get('type') !== '2' || q.get('currency') !== 'INR') return answer(400, { error: 'bad query' });
+    if (q.get('arrival_id') === 'XXX') return answer(200, { error: "Google Flights hasn't returned any results for this query." });
+    if (q.get('arrival_id') === 'LIM') return answer(429, { error: 'Your account has run out of searches.' });
+    return answer(200, SAMPLE);
   }
   hits++;
   remaining--;
